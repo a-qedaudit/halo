@@ -8,8 +8,8 @@ from typing import Any
 from datasets import Dataset, DatasetDict
 
 from halo.data.chat_render import resolve_final_turn_closers
-from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
+from halo.data.preprocessed.packed_split import PackedSplitWriter
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
@@ -123,20 +123,23 @@ def _tokenize_splits(
     tokenizer_or_processor: Any,
     config: PreprocessingConfig,
     eos_token_ids: frozenset[int] | None,
+    packed_writer: PackedSplitWriter | None,
 ) -> dict[str, Dataset]:
-    tokenize = tokenize_vlm_dataset if config.is_vlm else tokenize_dataset
     tokenized = {}
     for split, split_data in splits.items():
         if split_data is None:
             continue
-        rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
-        if config.pack_sequences:
-            rows = coordinated_pack(
-                rows,
-                seq_length=config.max_length,
-                strategy=config.packing_strategy,
-                split=split,
-                num_proc=resolve_map_num_proc(config.num_proc),
+        if config.is_vlm:
+            rows = tokenize_vlm_dataset(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
+        else:
+            rows = tokenize_dataset(
+                split_data,
+                tokenizer_or_processor,
+                config,
+                split,
+                eos_token_ids=eos_token_ids,
+                pack=config.pack_sequences,
+                packed_writer=packed_writer,
             )
         tokenized[split] = rows
     return tokenized
@@ -161,7 +164,11 @@ def _has_pixel_values(tokenized: dict[str, Dataset], config: PreprocessingConfig
 
 
 def _write_artifact(
-    splits: dict[str, Dataset], metadata: PreprocessedDatasetMetadata, config: PreprocessingConfig, output_dir: str
+    splits: dict[str, Dataset],
+    metadata: PreprocessedDatasetMetadata,
+    config: PreprocessingConfig,
+    output_dir: str,
+    packed_writer: PackedSplitWriter | None,
 ) -> dict[str, ShardIndex] | None:
     """Save the splits, sharded at ``num_shards > 1``, then the stamp; returns a sharded artifact's shard indices."""
     os.makedirs(output_dir, exist_ok=True)
@@ -174,6 +181,8 @@ def _write_artifact(
             shard_indices[split] = index
             write_stamped_sidecar(os.path.join(output_dir, split, SHARD_INDEX_FILE), index)
         _warn_on_shard_count_ceiling(shard_indices, config.num_shards)
+    elif packed_writer is not None and packed_writer.written:
+        packed_writer.finish(splits)
     else:
         # No shard index: every rank loads the whole dataset and its DataLoader splits by DP rank, at any DP size.
         DatasetDict(splits).save_to_disk(output_dir)
@@ -188,6 +197,8 @@ def preprocess_dataset(
     tokenizer_or_processor: Any,
     config: PreprocessingConfig,
     output_dir: str | None = None,
+    *,
+    staged_output: bool = False,
 ) -> dict[str, Any]:
     """Returns the baked ``train``/``test`` splits, ``metadata`` and, when sharded, ``shard_indices``."""
     _reject_unconsumed_image_columns(dataset, config)
@@ -208,7 +219,12 @@ def preprocess_dataset(
         resolve_label_eos_token_ids(config, tokenizer) if is_chat_bake(config.mode, config.is_vlm) else None
     )
     splits = {"train": train_data, "test": test_data}
-    tokenized = _tokenize_splits(splits, tokenizer_or_processor, config, eos_token_ids)
+    packed_writer = (
+        PackedSplitWriter(output_dir)
+        if output_dir and staged_output and config.num_shards == 1 and config.pack_sequences
+        else None
+    )
+    tokenized = _tokenize_splits(splits, tokenizer_or_processor, config, eos_token_ids, packed_writer)
     metadata = PreprocessedDatasetMetadata(
         model_name=config.model_name_or_path,
         tokenizer_vocab_size=len(tokenizer),
@@ -233,7 +249,7 @@ def preprocess_dataset(
     )
     result = {**tokenized, "metadata": metadata}
     if output_dir is not None:
-        shard_indices = _write_artifact(tokenized, metadata, config, output_dir)
+        shard_indices = _write_artifact(tokenized, metadata, config, output_dir, packed_writer)
         if shard_indices is not None:
             result["shard_indices"] = shard_indices
     return result

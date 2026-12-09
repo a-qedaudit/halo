@@ -247,6 +247,18 @@ def _own_cgroup_dirs() -> list[str]:
     return dirs
 
 
+def available_process_ram_bytes() -> int:
+    """Available host memory, limited by remaining space in each visible cgroup v2 ancestor."""
+    available = available_host_ram_bytes() or 0
+    for directory in _own_cgroup_dirs():
+        limit = _read_cgroup_file(os.path.join(directory, "memory.max"))
+        if limit and limit.isdecimal():
+            usage = _read_cgroup_file(os.path.join(directory, "memory.current"))
+            if usage and usage.isdecimal():
+                available = min(available, max(0, int(limit) - int(usage)))
+    return available
+
+
 def _cpu_quota_at(directory: str) -> int | None:
     """CPUs the cgroup at ``directory`` allows, rounded up, or ``None``: v2's ``cpu.max`` (``"<quota> <period>"``,
     ``max`` when unlimited), else v1's ``cpu.cfs_quota_us`` (``-1`` when unlimited) over ``cpu.cfs_period_us``."""

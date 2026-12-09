@@ -2,12 +2,15 @@
 arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
 import contextlib
+import glob
 import hashlib
 import logging
 import os
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
@@ -20,11 +23,19 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.pipeline.native_library import supports_native_library, warm_native_library
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
-from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
+from halo.data.sources.parquet_split import read_parquet_split
+from halo.data.sources.paths import (
+    EVAL_SPLIT_NAMES,
+    METADATA_FILE,
+    parse_dataset_destination,
+    parse_dataset_source,
+    parse_s3_uri,
+)
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
@@ -83,7 +94,19 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
+    # The final graph is available only after HF loads it. Overlap a possible native build with that load.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        if (
+            config.mode == "text"
+            and config.tokenizer_backend == "hf"
+            and min(config.num_proc or bake_num_proc(), available_cpu_count()) > 1
+            and os.path.isfile(os.path.join(config.model_name_or_path, "merges.txt"))
+            and supports_native_library()
+        ):
+            warm_native_library(pool)
+        tokenizer = AutoTokenizer.from_pretrained(
+            config.model_name_or_path, trust_remote_code=config.trust_remote_code
+        )
     apply_tokenizer_overrides(tokenizer, config)
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
@@ -107,11 +130,23 @@ def load_vlm_processor(config: PreprocessingConfig):
     return processor
 
 
-def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
+def _local_parquet_path(source: str) -> str | None:
+    kind, _, path = parse_dataset_source(source)
+    if kind == "local" and path.endswith(".parquet") and not glob.has_magic(path) and os.path.isfile(path):
+        return path
+    return None
+
+
+def load_input_dataset(
+    args: PrepareDatasetArguments, *, text_field: str | None = None, stream_parquet: bool = True
+) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
-    dataset = load_dataset_from_source(args.input)
+    path = _local_parquet_path(args.input) if stream_parquet and not args.test_size else None
+    dataset = read_parquet_split(path, text_field) if path is not None else None
+    if dataset is None:
+        dataset = load_dataset_from_source(args.input)
 
     if isinstance(dataset, Dataset):
         if args.test_size:
@@ -264,9 +299,15 @@ def bake(
     later run re-reads them."""
     logger.info(f"Processing dataset into {output_dir}")
     shutil.rmtree(scratch, ignore_errors=True)
+    prepare = preprocess_dataset
+    if config.pack_sequences and config.num_shards == 1 and config.mode == "text":
+        prepare = partial(prepare, staged_output=True)
     with scratch_dataset_maps(scratch):
-        metadata = preprocess_dataset(
-            dataset=dataset, tokenizer_or_processor=tokenizer_or_processor, config=config, output_dir=output_dir
+        metadata = prepare(
+            dataset=dataset,
+            tokenizer_or_processor=tokenizer_or_processor,
+            config=config,
+            output_dir=output_dir,
         )["metadata"]
 
     logger.info("=" * 60)
@@ -344,8 +385,15 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
+        local_parquet = _local_parquet_path(args.input) is not None
+        if local_parquet and not config.is_vlm and config.mode == "text":
+            with ThreadPoolExecutor(max_workers=1) as loader:
+                pending = loader.submit(load_input_dataset, args, text_field=config.text_field)
+                tokenizer_or_processor = load_tokenizer(config)
+                dataset = pending.result()
+        else:
+            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+            dataset = load_input_dataset(args, stream_parquet=False) if local_parquet else load_input_dataset(args)
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)

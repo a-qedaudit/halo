@@ -5,7 +5,7 @@
 Only SFT (text and VLM) supports offline pre-processing. DPO, SMPO, GRPO, and Classification use
 different data formats and tokenize during training. The script runs as a single process: launch it with
 plain `python`, since a `torchrun` or `accelerate` launch of several processes exits before the input loads.
-`--num_proc` sets HF `map` workers, not ranks. Its flags are the
+`--num_proc` sets the CPU worker count. Its flags are the
 `PreprocessingConfig` fields (`halo/data/preprocessed/metadata.py`) plus the tool's own
 `PrepareDatasetArguments`, spelled like the training YAML keys; a YAML file of them works as the first
 argument, with `--key=value` overrides after it.
@@ -13,6 +13,12 @@ argument, with `--key=value` overrides after it.
 The pipeline loads the input from S3, the HuggingFace Hub or a local path and tokenizes it with the tokenizer or VLM
 processor. It then optionally packs the rows (text SFT only) and shards them Megatron-LM style, and saves the result
 to S3, the Hub or a local path.
+
+In `--mode text`, Halo can stream a local Parquet file and encode its text directly from Arrow
+buffers. The native path supports deterministic ByteLevel BPE graphs such as Qwen3's. With
+`gcc` available, Halo builds the encoder once per process and unlinks the library as soon as it
+loads. On a read-only host, point `TMPDIR` at a writable filesystem that permits executable
+mappings. Unsupported tokenizer graphs and hosts without `gcc` use the configured tokenizer.
 
 > [!WARNING]
 > **`--max_length` must equal the training config's `max_length` exactly**
@@ -265,7 +271,8 @@ A second run to an output exits before the input loads while another bakes it wi
 (the lock sits beside the scratch directory). Bakes of one output from hosts with different caches are not
 serialized.
 
-Each tokenize, filter, label and pack step writes a full copy of the corpus. The tool writes them to a
+An unsharded native text bake can pack and write directly to the staged Arrow files.
+On the HF map path, each tokenize, filter, label and pack step writes a full copy of the corpus to a
 scratch directory under `HF_DATASETS_CACHE`, removed when the bake ends, so peak disk there is those
 copies, plus the baked dataset for an S3 or Hub output. The directory is named after `--output`, so a rerun to the same
 output first removes the copies a killed bake left there. Completion-only labels are stored at the integer
