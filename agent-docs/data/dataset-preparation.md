@@ -14,11 +14,14 @@ The pipeline loads the input from S3, the HuggingFace Hub or a local path and to
 processor. It then optionally packs the rows (text SFT only) and shards them Megatron-LM style, and saves the result
 to S3, the Hub or a local path.
 
-In `--mode text`, Halo can stream a local Parquet file and encode its text directly from Arrow
-buffers. The native path supports deterministic ByteLevel BPE graphs such as Qwen3's. With
-`gcc` available, Halo builds the encoder once per process and unlinks the library as soon as it
-loads. On a read-only host, point `TMPDIR` at a writable filesystem that permits executable
-mappings. Unsupported tokenizer graphs and hosts without `gcc` use the configured tokenizer.
+In `--mode text`, a local Parquet file, a directory of Parquet shards or a quoted Parquet glob
+can feed the tokenizer in Arrow batches. Files matched by a glob are read in sorted order.
+Directories with named splits follow Hugging Face split discovery.
+For a standard Hugging Face fast tokenizer, Halo uses its Rust backend to encode the text.
+On supported ByteLevel BPE graphs such as Qwen3's, Halo can encode directly from Arrow buffers.
+The native encoder and packer use `gcc` to build a process-local library. Halo unlinks the
+library after loading it. Set `TMPDIR` to a writable filesystem that permits executable mappings
+to select the build location. Without `gcc`, a packed bake uses the configured tokenizer and TRL packer.
 
 > [!WARNING]
 > **`--max_length` must equal the training config's `max_length` exactly**

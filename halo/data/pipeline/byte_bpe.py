@@ -9,17 +9,23 @@ import re
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from functools import cache, cached_property, partial
+from functools import cached_property, partial
 from operator import add, itemgetter
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import regex
-from tokenizers import Regex, Tokenizer, decoders, normalizers
+from tokenizers import Regex, Tokenizer, decoders, models, normalizers
 from transformers.tokenization_utils_tokenizers import TokenizersBackend
 
-from halo.data.pipeline.native_library import load_native_library, supports_native_library
+from halo.data.pipeline.native_library import (
+    BackgroundBuild,
+    load_native_library,
+    native_library_build,
+    supports_native_library,
+    warm_native_library,
+)
 
 try:
     from orjson import loads as _load_json
@@ -173,38 +179,63 @@ def _serialized_tables(backend, serialized, spans, library):
     return (byte_ids, merges) if status else None
 
 
-@cache
-def _character_classes(nfc: bool) -> np.ndarray:
-    # Derive categories from tokenizers' own regex engine, including its Unicode version.
-    classes = np.zeros(0x110000, dtype=np.uint8)
-    matchers = [decoders.Replace(Regex(pattern), "\0") for pattern in (r"[^\p{L}]+", r"[^\p{N}]+", r"\S+")]
-    # NFC can change a scalar on its own, compose it with its neighbor or reorder combining marks.
-    unstable = regex.compile(r"[\p{Cn}\p{NFC_QC=No}\p{NFC_QC=Maybe}\P{ccc=0}]+")
-    contraction = decoders.Replace(Regex(r"(?i:ll|ve|re|[sdtmrvle])"), "\0")
-    # Unassigned and private-use scalars have no case mapping or split class. Discard
-    # their runs before classifying the remaining contiguous spans.
-    unused = decoders.Replace(Regex(r"[\p{Cn}\p{Co}]+"), "\0")
-    for start, stop in ((128, 0xD800), (0xE000, 0x110000)):
-        characters = np.arange(start, stop, dtype="<u4").tobytes().decode("utf-32-le")
-        if nfc:
-            for run in unstable.finditer(characters):
-                classes[start + run.start() : start + run.end()] |= 0x80
-        assigned = unused.decode([characters])
-        for category, matcher in enumerate(matchers, 1):
-            for run in matcher.decode([assigned]).split("\0"):
-                if run:
-                    classes[ord(run[0]) : ord(run[-1]) + 1] |= category
-        for run in assigned.split("\0"):
-            if not run:
-                continue
-            cursor = ord(run[0])
-            for kept in contraction.decode([run]).split("\0"):
-                if kept:
-                    classes[cursor : ord(kept[0])] |= 0x40
-                    cursor = ord(kept[-1]) + 1
-            classes[cursor : ord(run[-1]) + 1] |= 0x40
+def _ranges(text):
+    for run in text.split("\0"):
+        if run:
+            yield slice(ord(run[0]), ord(run[-1]) + 1)
+
+
+def _marked_ranges(text, exclude):
+    return _ranges(decoders.Replace(Regex(exclude), "\0").decode([text]))
+
+
+def _character_classes() -> np.ndarray:
+    # Keep unassigned scalars on the normalizer path even when its Unicode version differs from Oniguruma's.
+    classes = np.full(0x110000, 0x80, dtype=np.uint8)
+    scalars = "\0".join(
+        np.arange(start, stop, dtype="<u4").tobytes().decode("utf-32-le")
+        for start, stop in ((128, 0xD800), (0xE000, 0x110000))
+    )
+    assigned = decoders.Replace(Regex(r"[\p{Cn}\p{Co}]+"), "\0").decode([scalars])
+    for span in _ranges(assigned):
+        classes[span] = 0x40
+    for span in _marked_ranges(assigned, r"(?i:ll|ve|re|[sdtmrvle])"):
+        classes[span] = 0
+    for category, exclude in enumerate((r"[^\p{L}]+", r"[^\p{N}]+", r"\S+"), 1):
+        for span in _marked_ranges(assigned, exclude):
+            classes[span] |= category
+
+    # A mark can reorder. Across a scalar boundary, NFC can compose only with a trailing unit
+    # of a canonical decomposition. NUL separates scalars while the tokenizer derives each NFD.
+    for span in _marked_ranges(assigned, r"\P{M}+"):
+        classes[span] |= 0x80
+    scalars = assigned.replace("\0", "")
+    parts = normalizers.NFD().normalize_str("\0".join(scalars)).split("\0")
+    decomposed = {char: nfd for char, nfd in zip(scalars, parts, strict=True) if char != nfd}
+    trailing = {unit for nfd in decomposed.values() for unit in nfd[1:]}
+    for unit in trailing:
+        classes[ord(unit)] |= 0x80
+    composed = normalizers.NFC().normalize_str("\0".join(decomposed)).split("\0")
+    for (char, nfd), nfc in zip(decomposed.items(), composed, strict=True):
+        if nfd[0] in trailing or nfc != char:
+            classes[ord(char)] |= 0x80
     classes.flags.writeable = False
     return classes
+
+
+_class_build = BackgroundBuild(_character_classes)
+
+
+def warm_byte_bpe() -> None:
+    """Overlap the native build and Unicode classification with loading a local tokenizer."""
+    warm_native_library()
+    _class_build.start()
+
+
+def finish_byte_bpe_warmup() -> None:
+    """Join speculative work even when this split needs a different encoder."""
+    native_library_build.join()
+    _class_build.join()
 
 
 def _library() -> ctypes.CDLL:
@@ -271,7 +302,19 @@ class ByteBPE:
         if not supports_standard_hf_encoding(tokenizer) or not supports_native_library():
             return None
         backend = tokenizer.backend_tokenizer
+        normalizer = backend.normalizer
+        pre = backend.pre_tokenizer
+        if (
+            not isinstance(backend.model, models.BPE)
+            or (normalizer is not None and not isinstance(normalizer, normalizers.NFC))
+            or pre is None
+        ):
+            return None
         try:
+            # Inspect the small pre-tokenizer graph before serializing the vocabulary and merge table.
+            pattern = _split_pattern(_load_json(pre.__getstate__()))
+            if pattern is None:
+                return None
             serialized = backend.__getstate__()
         except Exception as exc:
             # The tokenizers binding uses a plain Exception for a custom Python preprocessing step.
@@ -280,12 +323,12 @@ class ByteBPE:
             raise
         state, spans = _model_metadata(serialized)
         normalizer = state["normalizer"]
-        if normalizer not in (None, {"type": "NFC"}) or not _single_sequence_ids(state["post_processor"]):
-            return None
         pattern = _split_pattern(state["pre_tokenizer"])
         bpe = state["model"]
         if (
             pattern is None
+            or normalizer not in (None, {"type": "NFC"})
+            or not _single_sequence_ids(state["post_processor"])
             or bpe["type"] != "BPE"
             or bpe.get("dropout") is not None
             or bpe.get("ignore_merges")
@@ -301,23 +344,21 @@ class ByteBPE:
             return None
         if any(not t["content"] or t["id"] > _INT32_MAX for t in state["added_tokens"]):
             return None
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            class_build = pool.submit(_character_classes, normalizer is not None)
-            library = _library()
-            tables = _serialized_tables(backend, serialized, spans, library) if spans is not None else None
-            if tables is None:
-                if spans is not None:
-                    full_state = _load_json(serialized)
-                    bpe = full_state["model"]
-                    # The compact reader declined this layout. An uninspected setting after the
-                    # tables can change encoding, so only reuse the eligibility check on an exact match.
-                    full_state["model"] = {key: value for key, value in bpe.items() if key not in ("vocab", "merges")}
-                    full_state["model"]["vocab"] = None
-                    if full_state != state:
-                        return None
-                if len(bpe["merges"]) > _INT32_MAX or (tables := _bpe_tables(bpe)) is None:
+        library = _library()
+        tables = _serialized_tables(backend, serialized, spans, library) if spans is not None else None
+        if tables is None:
+            if spans is not None:
+                full_state = _load_json(serialized)
+                bpe = full_state["model"]
+                # The compact reader declined this layout. An uninspected setting after the
+                # tables can change encoding, so only reuse the eligibility check on an exact match.
+                full_state["model"] = {key: value for key, value in bpe.items() if key not in ("vocab", "merges")}
+                full_state["model"]["vocab"] = None
+                if full_state != state:
                     return None
-            classes = class_build.result()
+            if len(bpe["merges"]) > _INT32_MAX or (tables := _bpe_tables(bpe)) is None:
+                return None
+        classes = _class_build.result()
         byte_ids, merges = tables
         kind, prefix_space = pattern
         names = [t["content"].encode("utf-8") for t in state["added_tokens"]]
@@ -401,7 +442,7 @@ class ByteBPE:
         )
 
     def _row_spans(self, array, cap, eos, workers, split_added, buffers):
-        row_ptrs, lengths = self._native(array, cap, eos, workers, buffers, normalized=False)
+        row_ptrs, lengths = self._native(array, cap, eos, workers, buffers, normalized=self.normalizer is None)
         retry = np.flatnonzero(lengths == -2)
         if retry.size:
             texts = array.take(retry).to_pylist()

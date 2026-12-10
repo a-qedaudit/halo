@@ -23,6 +23,7 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
+from halo.data.pipeline.byte_bpe import finish_byte_bpe_warmup
 from halo.data.pipeline.coordinated_map import (
     coordinated_filter,
     coordinated_map,
@@ -248,7 +249,10 @@ def tokenize_dataset(
         "assistant_message_template that does not match the rendered assistant turn"
     )
     context = f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
-    ids = encode_text_split(dataset, tokenizer, config, split_name, pack)
+    try:
+        ids = encode_text_split(dataset, tokenizer, config, split_name, pack)
+    finally:
+        finish_byte_bpe_warmup()
     if ids is not None:
         with closing(ids):
             rows, accepted = build_text_split(ids, dataset, split_name, config, pack, writer=packed_writer)

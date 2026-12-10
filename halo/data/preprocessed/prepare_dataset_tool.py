@@ -13,7 +13,8 @@ from dataclasses import dataclass, field
 from functools import partial
 
 from accelerate import PartialState
-from datasets import Dataset, DatasetDict
+from datasets import Dataset, DatasetDict, load_dataset_builder
+from datasets.config import DATASET_STATE_JSON_FILENAME, DATASETDICT_JSON_FILENAME
 from filelock import FileLock, Timeout
 from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
@@ -22,8 +23,9 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTok
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
+from halo.data.pipeline.byte_bpe import finish_byte_bpe_warmup, warm_byte_bpe
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
-from halo.data.pipeline.native_library import supports_native_library, warm_native_library
+from halo.data.pipeline.native_library import supports_native_library
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
@@ -95,19 +97,22 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
     # The final graph is available only after HF loads it. Overlap a possible native build with that load.
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        if (
-            config.mode == "text"
-            and config.tokenizer_backend == "hf"
-            and min(config.num_proc or bake_num_proc(), available_cpu_count()) > 1
-            and os.path.isfile(os.path.join(config.model_name_or_path, "merges.txt"))
-            and supports_native_library()
-        ):
-            warm_native_library(pool)
+    if (
+        config.mode == "text"
+        and config.tokenizer_backend == "hf"
+        and min(config.num_proc or bake_num_proc(), available_cpu_count()) > 1
+        and os.path.isfile(os.path.join(config.model_name_or_path, "merges.txt"))
+        and supports_native_library()
+    ):
+        warm_byte_bpe()
+    try:
         tokenizer = AutoTokenizer.from_pretrained(
             config.model_name_or_path, trust_remote_code=config.trust_remote_code
         )
-    apply_tokenizer_overrides(tokenizer, config)
+        apply_tokenizer_overrides(tokenizer, config)
+    except BaseException:
+        finish_byte_bpe_warmup()
+        raise
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")
@@ -130,11 +135,35 @@ def load_vlm_processor(config: PreprocessingConfig):
     return processor
 
 
-def _local_parquet_path(source: str) -> str | None:
+def _local_parquet_source(source: str) -> str | None:
     kind, _, path = parse_dataset_source(source)
-    if kind == "local" and path.endswith(".parquet") and not glob.has_magic(path) and os.path.isfile(path):
+    if kind != "local":
+        return None
+    if os.path.isdir(path):
+        if any(
+            os.path.isfile(os.path.join(path, name))
+            for name in (DATASET_STATE_JSON_FILENAME, DATASETDICT_JSON_FILENAME)
+        ):
+            return None
+        pattern = os.path.join(glob.escape(path), "**", "*.parquet")
+        return path if next(glob.iglob(pattern, recursive=True), None) is not None else None
+    if path.endswith(".parquet") and (glob.has_magic(path) or os.path.isfile(path)):
         return path
     return None
+
+
+def _load_parquet_directory(path, text_field, stream):
+    # Directory discovery honors named train/test shards, split subdirectories and dataset cards.
+    builder = load_dataset_builder(path)
+    if builder.name != "parquet":
+        return None
+    files = builder.config.data_files
+    if stream and set(files) == {"train"} and not os.path.isfile(os.path.join(path, "README.md")):
+        dataset = read_parquet_split(files["train"], text_field, dataset_name=builder.dataset_name)
+        if dataset is not None:
+            return dataset
+    builder.download_and_prepare()
+    return builder.as_dataset()
 
 
 def load_input_dataset(
@@ -143,8 +172,13 @@ def load_input_dataset(
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
-    path = _local_parquet_path(args.input) if stream_parquet and not args.test_size else None
-    dataset = read_parquet_split(path, text_field) if path is not None else None
+    path = _local_parquet_source(args.input)
+    stream = stream_parquet and not args.test_size
+    dataset = None
+    if path and os.path.isdir(path):
+        dataset = _load_parquet_directory(path, text_field, stream)
+    elif path and stream:
+        dataset = read_parquet_split(path, text_field)
     if dataset is None:
         dataset = load_dataset_from_source(args.input)
 
@@ -385,7 +419,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        local_parquet = _local_parquet_path(args.input) is not None
+        local_parquet = _local_parquet_source(args.input) is not None
         if local_parquet and not config.is_vlm and config.mode == "text":
             with ThreadPoolExecutor(max_workers=1) as loader:
                 pending = loader.submit(load_input_dataset, args, text_field=config.text_field)

@@ -12,8 +12,35 @@ from datasets.utils.py_utils import convert_file_size_to_int
 
 from halo.data.pipeline.arrow_batches import fingerprint_stream
 
-# A stream ends with a four-byte continuation marker and a zero message size.
-_IPC_END_BYTES = 8
+
+def _stream_framing(schema):
+    # Both the schema and the end marker depend on Arrow's active IPC format.
+    stream = pa.BufferOutputStream()
+    with pa.ipc.new_stream(stream, schema):
+        pass
+    frame = stream.getvalue()
+    with pa.BufferReader(frame) as reader:
+        pa.ipc.read_schema(reader)
+        size = reader.tell()
+    return frame.slice(0, size), frame.slice(size)
+
+
+class _ShardPayload:
+    """Forward record batch bytes while each shard supplies its own schema and end marker."""
+
+    def __init__(self, schema):
+        header, _ = _stream_framing(schema)
+        self.header_remaining = header.size
+        self.file = None
+
+    def write(self, data):
+        # Arrow emits the logical stream's schema lazily, on its first write.
+        if self.header_remaining:
+            skip = min(len(data), self.header_remaining)
+            self.header_remaining -= skip
+            data = memoryview(data)[skip:]
+        if self.file is not None and len(data):
+            self.file.write(data)
 
 
 def _bounded_tables(table, payload_limit):
@@ -26,26 +53,38 @@ def _bounded_tables(table, payload_limit):
     yield from _bounded_tables(table.slice(middle), payload_limit)
 
 
-def _write_shards(tables, folder, schema, fingerprint_writer):
+def _write_shards(tables, folder, schema, fingerprint_writer, payload):
     limit = convert_file_size_to_int(config.MAX_SHARD_SIZE)
     if limit <= 0:
         raise ValueError("MAX_SHARD_SIZE must be positive.")
-    payload_limit = limit - schema.serialize().size - _IPC_END_BYTES
+    header, end = _stream_framing(schema)
+    payload_limit = limit - header.size - end.size
     paths = []
-    writer = None
+    file = None
     size = 0
     with ExitStack() as streams:
         for table in tables:
-            fingerprint_writer.write_table(table)
-            for piece, piece_bytes in _bounded_tables(table, payload_limit):
-                if writer is None or size + piece_bytes > payload_limit:
+            for index, (piece, piece_bytes) in enumerate(_bounded_tables(table, payload_limit)):
+                if file is None or size + piece_bytes > payload_limit:
                     streams.close()
                     path = folder / f"data-{len(paths):05d}.arrow"
                     paths.append(path)
-                    sink = streams.enter_context(pa.OSFile(str(path), "wb"))
-                    writer = streams.enter_context(pa.ipc.new_stream(sink, schema))
+                    file = streams.enter_context(pa.OSFile(str(path), "wb"))
+                    file.write(header)
+                    streams.callback(file.write, end)
                     size = 0
-                writer.write_table(piece)
+                if piece is table:
+                    payload.file = file
+                    try:
+                        fingerprint_writer.write_table(table)
+                    finally:
+                        payload.file = None
+                else:
+                    # Shard boundaries may split a logical record batch; its original framing is hashed once.
+                    if index == 0:
+                        fingerprint_writer.write_table(table)
+                    for batch in piece.to_batches():
+                        file.write(batch.serialize())
                 size += piece_bytes
     return [path.rename(folder / f"data-{i:05d}-of-{len(paths):05d}.arrow") for i, path in enumerate(paths)]
 
@@ -60,8 +99,9 @@ class PackedSplitWriter:
         folder = self.directory / split_name
         folder.mkdir(parents=True, exist_ok=False)
         features = Features.from_arrow_schema(first.schema)
-        with fingerprint_stream(first.schema, None) as (fingerprint_writer, digest):
-            paths = _write_shards(chain((first,), tables), folder, features.arrow_schema, fingerprint_writer)
+        payload = _ShardPayload(first.schema)
+        with fingerprint_stream(first.schema, None, payload) as (fingerprint_writer, digest):
+            paths = _write_shards(chain((first,), tables), folder, features.arrow_schema, fingerprint_writer, payload)
         fingerprint = digest.hexdigest()
         mapped = concat_tables([MemoryMappedTable.from_file(str(path)) for path in paths])
         info = DatasetInfo(features=features)

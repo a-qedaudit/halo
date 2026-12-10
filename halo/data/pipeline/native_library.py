@@ -6,15 +6,50 @@ import shutil
 import subprocess
 import tempfile
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import suppress
-from functools import cache
 from pathlib import Path
 
 from halo.env import env_str
 
-_compile_lock = threading.Lock()
-_pending_build: Future[ctypes.CDLL] | None = None
+
+class BackgroundBuild:
+    """One process-local build shared by speculative startup and all its consumers."""
+
+    def __init__(self, build):
+        self._build = build
+        self._lock = threading.Lock()
+        self._future = None
+
+    def start(self, executor: ThreadPoolExecutor | None = None) -> Future:
+        with self._lock:
+            if self._future is None:
+                if executor is not None:
+                    self._future = executor.submit(self._build)
+                else:
+                    pool = ThreadPoolExecutor(max_workers=1)
+                    try:
+                        self._future = pool.submit(self._build)
+                    finally:
+                        pool.shutdown(wait=False)
+            return self._future
+
+    def join(self) -> None:
+        with self._lock:
+            future = self._future
+        if future is not None:
+            # An ineligible caller only waits. The native consumer checks the build result.
+            wait((future,))
+
+    def result(self):
+        future = self.start()
+        try:
+            return future.result()
+        except BaseException:
+            with self._lock:
+                if self._future is future:
+                    self._future = None
+            raise
 
 
 def supports_native_library() -> bool:
@@ -51,7 +86,6 @@ def _build_directory():
     raise PermissionError(f"Native preprocessing needs writable executable scratch. Set TMPDIR. Tried {tried}.")
 
 
-@cache
 def _compile() -> ctypes.CDLL:
     source = Path(__file__).with_name("fast_text_ops.c").resolve()
     with _build_directory() as directory:
@@ -65,19 +99,14 @@ def _compile() -> ctypes.CDLL:
         return ctypes.CDLL(str(library))
 
 
-def warm_native_library(executor: ThreadPoolExecutor) -> None:
-    """Overlap compilation with tokenizer loading. An eligible caller observes the result or build error."""
-    global _pending_build
-    with _compile_lock:
-        if _pending_build is None:
-            _pending_build = executor.submit(_compile)
+native_library_build = BackgroundBuild(_compile)
+
+
+def warm_native_library(executor: ThreadPoolExecutor | None = None) -> None:
+    """Start the build once, optionally on a caller-owned executor."""
+    native_library_build.start(executor)
 
 
 def load_native_library() -> ctypes.CDLL:
     """Compile once for the host CPU, then unlink the mapped shared object."""
-    global _pending_build
-    with _compile_lock:
-        if _pending_build is None:
-            return _compile()
-        build, _pending_build = _pending_build, None
-        return build.result()
+    return native_library_build.result()

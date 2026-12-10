@@ -6,6 +6,7 @@ import random
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import numpy as np
@@ -14,8 +15,10 @@ import pytest
 from tokenizers import AddedToken, Regex, Tokenizer, models, normalizers, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
-from halo.data.pipeline import native_library
+from halo.data.pipeline import byte_bpe, native_library
 from halo.data.pipeline.byte_bpe import ByteBPE
+from halo.data.preprocessed import prepare_dataset_tool
+from halo.data.preprocessed.metadata import PreprocessingConfig
 
 _PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
@@ -305,6 +308,59 @@ def test_nfc_across_ascii_boundaries(tokenizer):
     assert actual.to_pylist() == wrapper(texts, add_special_tokens=False)["input_ids"]
 
 
+def test_unsupported_split_skips_vocabulary_serialization(monkeypatch):
+    backend = Tokenizer(models.BPE())
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    wrapper = PreTrainedTokenizerFast(tokenizer_object=backend)
+
+    def unexpected(_):
+        pytest.fail("An unsupported pre-tokenizer serialized its entire vocabulary")
+
+    monkeypatch.setattr(Tokenizer, "__getstate__", unexpected)
+    assert ByteBPE.from_tokenizer(wrapper) is None
+
+
+def test_tokenizer_load_can_finish_while_native_build_runs(tmp_path, monkeypatch):
+    started, release = Event(), Event()
+
+    def compile_library():
+        started.set()
+        assert release.wait(10)
+        return object()
+
+    build = native_library.BackgroundBuild(compile_library)
+    monkeypatch.setattr(byte_bpe, "native_library_build", build)
+    monkeypatch.setattr(native_library, "native_library_build", build)
+    monkeypatch.setattr(prepare_dataset_tool, "available_cpu_count", lambda: 2)
+    (tmp_path / "merges.txt").touch()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel({"x": 0})))
+    monkeypatch.setattr(prepare_dataset_tool.AutoTokenizer, "from_pretrained", lambda *args, **kwargs: tokenizer)
+    config = PreprocessingConfig(model_name_or_path=str(tmp_path), mode="text", num_proc=2)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        loading = executor.submit(prepare_dataset_tool.load_tokenizer, config)
+        try:
+            assert started.wait(10)
+            assert loading.result(timeout=5) is tokenizer
+            assert not build.start().done()
+        finally:
+            release.set()
+            byte_bpe.finish_byte_bpe_warmup()
+    assert build.start().done()
+
+
+def test_real_noexec_scratch_unlinks_mapped_library(tmp_path, monkeypatch):
+    scratch = Path("/run/lock")
+    if not scratch.is_dir() or not os.statvfs(scratch).f_flag & os.ST_NOEXEC:
+        pytest.skip("needs an ST_NOEXEC mount at /run/lock")
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    monkeypatch.setenv("HALO_DATA_ROOT", str(tmp_path))
+    monkeypatch.setattr(native_library.native_library_build, "_future", None)
+    mapped = Path(native_library.load_native_library()._name)
+    assert mapped.parent.parent == tmp_path
+    assert f"{mapped} (deleted)" in Path("/proc/self/maps").read_text()
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("allowed", ["TMPDIR", "HALO_DATA_ROOT", "HOME/.cache", "HOME"])
 def test_load_on_executable_scratch_and_unlink(tmp_path, monkeypatch, allowed):
     for key in ("TMPDIR", "HALO_DATA_ROOT", "XDG_CACHE_HOME", "HOME", "HF_DATASETS_CACHE"):
@@ -317,7 +373,7 @@ def test_load_on_executable_scratch_and_unlink(tmp_path, monkeypatch, allowed):
         return SimpleNamespace(f_flag=0 if Path(path) == selected else os.ST_NOEXEC)
 
     monkeypatch.setattr(os, "statvfs", flags)
-    native_library._compile.cache_clear()
+    monkeypatch.setattr(native_library.native_library_build, "_future", None)
     library = native_library.load_native_library()
     mapped = Path(library._name)
     assert mapped.parent.parent == selected
@@ -335,7 +391,7 @@ def test_native_graph_raises_without_executable_scratch(tmp_path, monkeypatch):
     backend = Tokenizer(models.BPE(vocab, []))
     backend.pre_tokenizer = pre_tokenizers.ByteLevel()
     wrapper = PreTrainedTokenizerFast(tokenizer_object=backend)
-    native_library._compile.cache_clear()
+    monkeypatch.setattr(native_library.native_library_build, "_future", None)
     assert native_library.supports_native_library()
     with pytest.raises(PermissionError, match="TMPDIR"):
         ByteBPE.from_tokenizer(wrapper)
@@ -346,7 +402,7 @@ def test_native_graph_raises_without_executable_scratch(tmp_path, monkeypatch):
 @pytest.mark.parametrize("stage", ["compile", "load"])
 def test_native_loader_propagates_warmup_errors(tmp_path, monkeypatch, stage):
     monkeypatch.setenv("TMPDIR", str(tmp_path))
-    native_library._compile.cache_clear()
+    monkeypatch.setattr(native_library.native_library_build, "_future", None)
     if stage == "compile":
         error = subprocess.CalledProcessError(1, "gcc")
         target, name = subprocess, "run"
@@ -357,8 +413,8 @@ def test_native_loader_propagates_warmup_errors(tmp_path, monkeypatch, stage):
     def fail(*args, **kwargs):
         raise error
 
-    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as compiler:
-        patch.setattr(target, name, fail)
+    monkeypatch.setattr(target, name, fail)
+    with ThreadPoolExecutor(max_workers=1) as compiler:
         native_library.warm_native_library(compiler)
     with pytest.raises(type(error)) as raised:
         native_library.load_native_library()

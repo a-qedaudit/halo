@@ -14,24 +14,23 @@ from halo.data.pipeline.arrow_batches import dataset_from_tables
 from halo.data.pipeline.arrow_packing import pack_token_rows, pack_token_spans
 from halo.data.pipeline.byte_bpe import ByteBPE, TokenSpans
 from halo.data.pipeline.coordinated_map import PACK_BATCH_ROWS, resolve_map_num_proc, run_load_rank_first
+from halo.data.pipeline.hf_text import encode_hf_batches, resolve_hf_batch_backend
+from halo.data.pipeline.native_library import supports_native_library
 from halo.data.sources.parquet_split import ParquetSplit, supports_plain_text
-from halo.hardware import available_cpu_count, available_process_ram_bytes
+from halo.hardware import available_cpu_count
 from halo.runtime.ranks import launcher_global_world_size
 
 logger = logging.getLogger(__name__)
 
-# Allow for byte-level expansion to int32 IDs, output copies, masks and concurrent tokenizer allocations.
-_MEMORY_EXPANSION = 16
 _MAX_TEXT_BATCH_BYTES = 64 << 20
+# Rust keeps full Encoding objects until their IDs have been copied into Arrow.
+_HF_BATCH_BYTES = 256 << 10
+_HF_BATCH_ROWS = 64
 
 
-def text_input_budget() -> int:
-    return min(1 << 30, available_process_ram_bytes() // _MEMORY_EXPANSION)
-
-
-def _bounded_chunks(column):
+def _bounded_chunks(column, max_bytes=_MAX_TEXT_BATCH_BYTES, max_rows=None):
     for chunk in column.iterchunks():
-        if chunk.nbytes <= _MAX_TEXT_BATCH_BYTES:
+        if chunk.nbytes <= max_bytes and (max_rows is None or len(chunk) <= max_rows):
             if len(chunk):
                 yield chunk
             continue
@@ -39,14 +38,16 @@ def _bounded_chunks(column):
         offsets = np.frombuffer(chunk.buffers()[1], dtype=dtype)[chunk.offset : chunk.offset + len(chunk) + 1]
         start = 0
         while start < len(chunk):
-            last = int(np.searchsorted(offsets, int(offsets[start]) + _MAX_TEXT_BATCH_BYTES, side="right")) - 1
+            last = int(np.searchsorted(offsets, int(offsets[start]) + max_bytes, side="right")) - 1
             end = max(start + 1, last)
+            if max_rows is not None:
+                end = min(end, start + max_rows)
             yield chunk.slice(start, end - start)
             start = end
 
 
 def _text_batches(column):
-    # Small Parquet batches decode with less temporary memory. Group them before starting encoder workers.
+    # Group small in-memory Arrow chunks before starting native encoder workers.
     pending = []
     size = 0
     for chunk in _bounded_chunks(column):
@@ -60,26 +61,23 @@ def _text_batches(column):
         yield pending[0] if len(pending) == 1 else pa.concat_arrays(pending)
 
 
-def _parquet_batches(dataset, field):
-    for table in dataset.iter_tables():
-        yield from _bounded_chunks(table.column(field))
-
-
-def _prepare_parquet_encoder(tokenizer, batches):
-    # Fill the beginning of the pipeline while the live tokenizer builds its native model.
-    # Keep the decoded prefix small even for a corpus backed by a scratch mapping.
-    held = []
-    size = 0
-    limit = min(text_input_budget(), _MAX_TEXT_BATCH_BYTES)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        model = pool.submit(ByteBPE.from_tokenizer, tokenizer)
-        while size < limit and not model.done():
-            chunk = next(batches, None)
-            if chunk is None:
-                break
-            held.append(chunk)
-            size += chunk.nbytes
-        return model.result(), chain(held, batches)
+def _source_batches(dataset, field, *, native):
+    if dataset._indices is not None:
+        # The public iterator applies a selection or shuffle before handing us its Arrow buffers.
+        tables = dataset.with_format("arrow", columns=[field]).iter(batch_size=1024)
+    elif isinstance(dataset, ParquetSplit) and dataset.deferred:
+        tables = dataset.iter_tables()
+    elif native:
+        yield from _text_batches(dataset.data.column(field))
+        return
+    else:
+        tables = (dataset.data,)
+    for table in tables:
+        column = table.column(field)
+        if native:
+            yield from _bounded_chunks(column)
+        else:
+            yield from _bounded_chunks(column, _HF_BATCH_BYTES, _HF_BATCH_ROWS)
 
 
 def _prefetch(batches):
@@ -119,6 +117,7 @@ def _encode_column(batches, encoder, config, workers, pack):
 
 def encode_text_split(dataset, tokenizer, config, split_name, pack):
     """Yield accepted token rows in source order when the input and tokenizer support direct buffer access."""
+    format_options = dataset.format
     if (
         config.mode != "text"
         or config.tokenizer_backend != "hf"
@@ -126,32 +125,31 @@ def encode_text_split(dataset, tokenizer, config, split_name, pack):
         or config.train_on_completions_only
         or launcher_global_world_size() != 1
         or not len(dataset)
-        or dataset._indices is not None
-        or dataset._format_type is not None
+        or format_options["type"] is not None
+        # Dataset.format expands the default to all columns, losing the explicit column selection.
         or dataset._format_columns is not None
-        or dataset._format_kwargs
-        or dataset._output_all_columns
+        or format_options["format_kwargs"]
+        or format_options["output_all_columns"]
         or not supports_plain_text(dataset.features, config.text_field)
     ):
         return None
-    workers = min(available_cpu_count(), resolve_map_num_proc(config.num_proc))
+    workers = max(1, min(available_cpu_count(), resolve_map_num_proc(config.num_proc)))
     streaming = isinstance(dataset, ParquetSplit) and dataset.deferred
-    if streaming:
-        batches = _parquet_batches(dataset, config.text_field)
-    else:
-        column = dataset.data.column(config.text_field)
-        if column.nbytes > text_input_budget():
+    if pack and not supports_native_library():
+        return None
+    encoder = ByteBPE.from_tokenizer(tokenizer)
+    batches = _source_batches(dataset, config.text_field, native=encoder is not None)
+    if encoder is None:
+        backend = resolve_hf_batch_backend(tokenizer)
+        if backend is None:
             return None
-        batches = _text_batches(column)
+        logger.info("Encoding the %s split with %s in Arrow batches.", split_name, type(tokenizer).__name__)
+        return encode_hf_batches(
+            batches, backend, tokenizer.eos_token_id if config.append_eos else None, config, workers, pack
+        )
     if streaming and workers > 1:
-        encoder, batches = _prepare_parquet_encoder(tokenizer, batches)
         batches = _prefetch(batches)
         workers -= 1
-    else:
-        encoder = ByteBPE.from_tokenizer(tokenizer)
-    if encoder is None:
-        logger.info("Using %s to encode the %s split.", type(tokenizer).__name__, split_name)
-        return None
     if streaming and pack and workers > 1:
         # Leave a CPU for the caller to pack and write the previous batch.
         return _prefetch(_encode_column(batches, encoder, config, workers - 1, pack))

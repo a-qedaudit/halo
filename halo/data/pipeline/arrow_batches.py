@@ -18,18 +18,21 @@ _MAX_BUFFER_BYTES = 1 << 30
 class _FingerprintSink:
     closed = False
 
-    def __init__(self, split):
+    def __init__(self, split, output=None):
+        self.output = output
         self.digest = xxhash.xxh64(str(split).encode())
 
     def write(self, buffer):
         self.digest.update(buffer)
+        if self.output is not None:
+            self.output.write(buffer)
         return len(buffer)
 
 
 @contextmanager
-def fingerprint_stream(schema: pa.Schema, split):
+def fingerprint_stream(schema: pa.Schema, split, output=None):
     """Yield an IPC writer and its digest. Closing the writer includes the end marker in the hash."""
-    sink = _FingerprintSink(split)
+    sink = _FingerprintSink(split, output)
     with pa.ipc.new_stream(sink, schema) as writer:
         yield writer, sink.digest
 
@@ -61,7 +64,8 @@ def dataset_from_tables(
             continue
         with tempfile.NamedTemporaryFile(dir=directory, suffix=".arrow", delete=False) as scratch:
             try:
-                with pa.ipc.new_stream(scratch, table.schema) as writer:
+                sink = _FingerprintSink(split, scratch) if fingerprint is None else scratch
+                with pa.ipc.new_stream(sink, table.schema) as writer:
                     if buffered:
                         writer.write_table(pa.concat_tables(buffered))
                         buffered.clear()
@@ -71,7 +75,7 @@ def dataset_from_tables(
                 scratch.flush()
                 mapped = MemoryMappedTable.from_file(scratch.name)
                 if fingerprint is None:
-                    fingerprint = table_fingerprint(mapped.table, split)
+                    fingerprint = sink.digest.hexdigest()
                 return Dataset(mapped, info=info() if callable(info) else info, split=split, fingerprint=fingerprint)
             except BaseException:
                 Path(scratch.name).unlink(missing_ok=True)

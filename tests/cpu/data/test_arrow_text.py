@@ -1,12 +1,13 @@
 """Streaming text preparation, packing boundaries, source snapshots and the HF fallback."""
 
 import pickle
+import threading
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from datasets import ClassLabel, Dataset, DatasetDict, Features, Value, load_from_disk
-from tokenizers import Tokenizer, models, pre_tokenizers
+from tokenizers import Tokenizer, models, normalizers, pre_tokenizers, processors
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline import arrow_batches, byte_bpe
@@ -142,14 +143,117 @@ def test_existing_token_columns_keep_the_hf_writer_type(tmp_path, tokenizer, col
     assert actual.data.table.equals(expected.data.table)
 
 
-def test_rejected_documents_and_unsupported_tokenizer(tmp_path):
-    source = _source(tmp_path, ["word", None])
-    backend = Tokenizer(models.WordLevel({"word": 0, "<unk>": 1}, unk_token="<unk>"))
+@pytest.mark.parametrize("source_kind", ["parquet", "memory", "selection"])
+@pytest.mark.parametrize("strategy", [None, "bfd", "bfd_split", "wrapped"])
+@pytest.mark.parametrize("append_eos", [True, False])
+def test_hf_batch_matches_row_map_and_pack(tmp_path, source_kind, strategy, append_eos):
+    words = {"a": 0, "b": 1, "<unk>": 2, "<EOS>": 3}
+    backend = Tokenizer(models.WordLevel(words, unk_token="<unk>"))
+    backend.normalizer = normalizers.Replace("!", "")
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    backend.post_processor = processors.TemplateProcessing(single="$A <EOS>", special_tokens=[("<EOS>", 3)])
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<EOS>", pad_token="<EOS>")
+    tokenizer.split_special_tokens = True
+    texts = ["a b a", None, "", "!", "b", "a <EOS>", "a b", "a", "é"] * 17
+    if source_kind == "parquet":
+        source = _source(tmp_path, texts)
+    else:
+        source = Dataset.from_dict({"a.b": texts})
+        if source_kind == "selection":
+            source = source.select(range(len(source) - 1, -1, -1))
+    config = PreprocessingConfig(
+        mode="text",
+        text_field="a.b",
+        model_name_or_path="local",
+        max_length=2,
+        num_proc=3,
+        pack_sequences=strategy is not None,
+        packing_strategy=strategy or "bfd",
+        append_eos=append_eos,
+    )
+    assert byte_bpe.ByteBPE.from_tokenizer(tokenizer) is None
+    # Simulate a tokenizer previously used for a left-truncated, padded batch.
+    backend = tokenizer.backend_tokenizer
+    backend.enable_truncation(1, direction="left")
+    backend.enable_padding(length=5, pad_id=3, pad_token="<EOS>")
+    state = backend.to_str()
+    ids = arrow_text.encode_text_split(source, tokenizer, config, "train", pack=bool(strategy))
+    assert ids is not None
+    actual, count = arrow_text.build_text_split(ids, source, "train", config, pack=bool(strategy))
+    if source_kind == "parquet":
+        assert source.deferred
+    assert backend.to_str() == state
+
+    process = build_text_row_processor(tokenizer, 2, "a.b", append_eos=append_eos, truncate=strategy is None)
+    reference = source.map(process, remove_columns=source.column_names).filter(is_valid_example)
+    assert count == len(reference)
+    if strategy:
+        reference = coordinated_pack(reference, 2, strategy, num_proc=1)
+    assert actual[:] == reference[:]
+
+
+@pytest.mark.parametrize("parallelism", [None, "true", "false"])
+def test_hf_worker_budget_and_oversized_document(tmp_path, monkeypatch, parallelism):
+    if parallelism is None:
+        monkeypatch.delenv("TOKENIZERS_PARALLELISM", raising=False)
+    else:
+        monkeypatch.setenv("TOKENIZERS_PARALLELISM", parallelism)
+    source = _source(tmp_path, ["a", "a " * 150_000, "", None, "a", "a"])
+    config = PreprocessingConfig(mode="text", text_field="a.b", model_name_or_path="local", max_length=1, num_proc=2)
+    backend = Tokenizer(models.WordLevel({"a": 0, "[unk]": 1}, unk_token="[unk]"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<EOS>")
-    config = PreprocessingConfig(mode="text", text_field="a.b", model_name_or_path="local", num_proc=1)
+    batch_sizes = []
+    original = Tokenizer.encode_batch_fast
+
+    def encode(self, documents, **kwargs):
+        batch_sizes.append(len(documents))
+        return original(self, documents, **kwargs)
+
+    monkeypatch.setattr(Tokenizer, "encode_batch_fast", encode)
+    actual = tokenize_dataset(source, tokenizer, config)
+    assert actual["input_ids"][:] == [[tokenizer.eos_token_id]] * 4
+    assert 1 in batch_sizes
+    if parallelism != "false":
+        assert max(batch_sizes) <= config.num_proc
+    assert source.deferred
+
+
+def test_hf_callback_error_joins_workers_and_preserves_existing_settings(tmp_path, monkeypatch):
+    threads = set()
+
+    class RejectText:
+        def pre_tokenize(self, text):
+            threads.add(threading.current_thread())
+            raise ValueError("document rejected by pre-tokenizer")
+
+    monkeypatch.setenv("TOKENIZERS_PARALLELISM", "false")
+    source = _source(tmp_path, ["text"] * 512)
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel({"text": 0})))
+    backend = tokenizer.backend_tokenizer
+    backend.pre_tokenizer = pre_tokenizers.PreTokenizer.custom(RejectText())
+    config = PreprocessingConfig(mode="text", text_field="a.b", model_name_or_path="local", num_proc=3)
+    with pytest.raises(Exception, match="document rejected by pre-tokenizer"):
+        tokenize_dataset(source, tokenizer, config)
+    assert threads and all(not thread.is_alive() for thread in threads)
+    assert source.deferred
+
+    backend.enable_truncation(max_length=1)
+    monkeypatch.setattr(source, "iter_tables", lambda: pytest.fail("decoded before selecting an encoder"))
     assert arrow_text.encode_text_split(source, tokenizer, config, "train", False) is None
-    with scratch_dataset_maps(str(tmp_path / "maps")):
-        assert tokenize_dataset(source, tokenizer, config)["input_ids"][:] == [[0, tokenizer.eos_token_id]]
+    assert backend.truncation["max_length"] == 1
+
+
+def test_tokenizer_override_declines_before_opening_parquet(tmp_path, monkeypatch):
+    class CustomTokenizer(PreTrainedTokenizerFast):
+        def __call__(self, *args, **kwargs):
+            return super().__call__(*args, **kwargs)
+
+    source = _source(tmp_path, ["word", None])
+    tokenizer = CustomTokenizer(tokenizer_object=Tokenizer(models.WordLevel({"word": 0})))
+    config = PreprocessingConfig(mode="text", text_field="a.b", model_name_or_path="local", num_proc=2)
+    monkeypatch.setattr(source, "iter_tables", lambda: pytest.fail("decoded before selecting an encoder"))
+    assert arrow_text.encode_text_split(source, tokenizer, config, "train", False) is None
 
 
 def test_spill_writes_a_single_ordered_stream_and_removes_failed_writes(tmp_path, monkeypatch):
