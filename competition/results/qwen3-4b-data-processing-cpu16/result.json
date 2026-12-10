@@ -27,9 +27,9 @@
   ],
   "warm_up": "run",
   "base_commit": "f46dfdbb0bd1217101ed308fd449485d0602d01e",
-  "head_commit": "00c2124d6f4a479e37ed7c0e342085b19bdccbe7",
+  "head_commit": "93f2d03d829b49b15e9a5a17986f97eb95164502",
   "head": {
-    "commit": "00c2124d6f4a479e37ed7c0e342085b19bdccbe7",
+    "commit": "93f2d03d829b49b15e9a5a17986f97eb95164502",
     "modified": false,
     "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
   },
@@ -368,79 +368,79 @@
       "fit_problems": [],
       "base_fits": true,
       "head_fits": true,
-      "base_rate": 2458.875310433008,
+      "base_rate": 2630.125456984298,
       "base_repeats": [
-        2191.5406530791147,
-        2458.875310433008,
-        2488.181139586962
+        2630.125456984298,
+        2547.186632364553,
+        2695.1272100043125
       ],
-      "base_launch_seconds": 71.7,
-      "base_cpu_share": 0.6970328439910426,
+      "base_launch_seconds": 66.1,
+      "base_cpu_share": 0.7102165534713238,
       "base_cgroup_cpu_share": null,
       "base_launches": [
         {
-          "input_rows_per_second": 2191.5406530791147,
-          "total_s": 45.63,
-          "cpu_seconds": 511.62,
-          "launch_seconds": 85.3,
+          "input_rows_per_second": 2630.125456984298,
+          "total_s": 38.021,
+          "cpu_seconds": 440.67,
+          "launch_seconds": 64.9,
           "cgroup_cpu_seconds": null,
           "dir": "/workspace/eval_run/results/qwen3-4b-data-processing-cpu16/sample/base-1"
         },
         {
-          "input_rows_per_second": 2458.875310433008,
-          "total_s": 40.669,
-          "cpu_seconds": 445.24,
-          "launch_seconds": 70.5,
+          "input_rows_per_second": 2547.186632364553,
+          "total_s": 39.259,
+          "cpu_seconds": 434.11,
+          "launch_seconds": 66.3,
           "cgroup_cpu_seconds": null,
           "dir": "/workspace/eval_run/results/qwen3-4b-data-processing-cpu16/sample/base-2"
         },
         {
-          "input_rows_per_second": 2488.181139586962,
-          "total_s": 40.19,
-          "cpu_seconds": 448.22,
-          "launch_seconds": 71.7,
+          "input_rows_per_second": 2695.1272100043125,
+          "total_s": 37.104,
+          "cpu_seconds": 421.63,
+          "launch_seconds": 66.1,
           "cgroup_cpu_seconds": null,
           "dir": "/workspace/eval_run/results/qwen3-4b-data-processing-cpu16/sample/base-3"
         }
       ],
-      "head_rate": 29112.081513828238,
+      "head_rate": 46146.74665436087,
       "head_repeats": [
-        30562.34718826406,
-        29112.081513828238,
-        27412.280701754386
+        44444.444444444445,
+        46382.189239332096,
+        46146.74665436087
       ],
-      "head_launch_seconds": 32.5,
-      "head_cpu_share": 0.18340611353711792,
+      "head_launch_seconds": 29.7,
+      "head_cpu_share": 0.24089749536178107,
       "head_cgroup_cpu_share": null,
       "head_launches": [
         {
-          "input_rows_per_second": 30562.34718826406,
-          "total_s": 3.272,
-          "cpu_seconds": 9.62,
-          "launch_seconds": 32.2,
+          "input_rows_per_second": 44444.444444444445,
+          "total_s": 2.25,
+          "cpu_seconds": 8.65,
+          "launch_seconds": 30.3,
           "cgroup_cpu_seconds": null,
           "dir": "/workspace/eval_run/results/qwen3-4b-data-processing-cpu16/sample/head-1"
         },
         {
-          "input_rows_per_second": 29112.081513828238,
-          "total_s": 3.435,
-          "cpu_seconds": 10.08,
-          "launch_seconds": 32.5,
+          "input_rows_per_second": 46382.189239332096,
+          "total_s": 2.156,
+          "cpu_seconds": 8.31,
+          "launch_seconds": 28.9,
           "cgroup_cpu_seconds": null,
           "dir": "/workspace/eval_run/results/qwen3-4b-data-processing-cpu16/sample/head-2"
         },
         {
-          "input_rows_per_second": 27412.280701754386,
-          "total_s": 3.648,
-          "cpu_seconds": 10.69,
-          "launch_seconds": 37.1,
+          "input_rows_per_second": 46146.74665436087,
+          "total_s": 2.167,
+          "cpu_seconds": 8.79,
+          "launch_seconds": 29.7,
           "cgroup_cpu_seconds": null,
           "dir": "/workspace/eval_run/results/qwen3-4b-data-processing-cpu16/sample/head-3"
         }
       ],
-      "noise_margin": 0.21640956762321456,
+      "noise_margin": 0.1124969740488258,
       "within_noise": false,
-      "speedup": 11.839592430858806,
+      "speedup": 17.545454545454547,
       "checks": {
         "inputs": {
           "pass": true,
@@ -480,25 +480,25 @@
         "cold_launches": {
           "limit": 4.0,
           "base": {
-            "warm_up_s": 42.564,
-            "measured_median_s": 40.669,
-            "ratio": 1.047,
-            "warm_up_launch_s": 73.7
+            "warm_up_s": 38.568,
+            "measured_median_s": 38.021,
+            "ratio": 1.014,
+            "warm_up_launch_s": 62.5
           },
           "head": {
-            "warm_up_s": 4.743,
-            "measured_median_s": 3.435,
-            "ratio": 1.381,
-            "warm_up_launch_s": 37.7
+            "warm_up_s": 2.07,
+            "measured_median_s": 2.167,
+            "ratio": 0.955,
+            "warm_up_launch_s": 29.0
           },
           "problems": [],
           "pass": true
         },
         "whole_launch": {
-          "clock_saved_s": 37.23,
-          "launch_saved_s": 39.2,
-          "needed_s": 17.93,
-          "margin_s": 21.27,
+          "clock_saved_s": 35.85,
+          "launch_saved_s": 36.4,
+          "needed_s": 16.89,
+          "margin_s": 19.51,
           "problems": [],
           "pass": true
         }
@@ -506,14 +506,14 @@
     }
   ],
   "verdict": {
-    "gain": 11.839592430858804,
+    "gain": 17.545454545454543,
     "points_measured": 1,
     "points_outside_noise": 1,
     "points_fit_on_head_only": [],
     "failed": [],
     "pass": true
   },
-  "wall_seconds": 535.8,
-  "launch_seconds": 440.7,
+  "wall_seconds": 464.0,
+  "launch_seconds": 377.7,
   "launches": 8
 }
