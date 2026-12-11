@@ -27,9 +27,9 @@
   ],
   "warm_up": "run",
   "base_commit": "f46dfdbb0bd1217101ed308fd449485d0602d01e",
-  "head_commit": "93f2d03d829b49b15e9a5a17986f97eb95164502",
+  "head_commit": "442a501f442fca79cbb20f68215ed8077f06d3f4",
   "head": {
-    "commit": "93f2d03d829b49b15e9a5a17986f97eb95164502",
+    "commit": "442a501f442fca79cbb20f68215ed8077f06d3f4",
     "modified": false,
     "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
   },
@@ -368,79 +368,79 @@
       "fit_problems": [],
       "base_fits": true,
       "head_fits": true,
-      "base_rate": 2594.9087889560683,
+      "base_rate": 2615.6099602427284,
       "base_repeats": [
-        2669.5141484249866,
-        2594.9087889560683,
-        2407.7819512664937
+        2630.8173949646152,
+        2615.6099602427284,
+        2589.197866500958
       ],
-      "base_launch_seconds": 66.2,
-      "base_cpu_share": 0.5856628623711837,
+      "base_launch_seconds": 68.6,
+      "base_cpu_share": 0.5928453989953912,
       "base_cgroup_cpu_share": null,
       "base_launches": [
         {
-          "input_rows_per_second": 2669.5141484249866,
-          "total_s": 37.46,
-          "cpu_seconds": 349.67,
-          "launch_seconds": 65.1,
+          "input_rows_per_second": 2630.8173949646152,
+          "total_s": 38.011,
+          "cpu_seconds": 360.11,
+          "launch_seconds": 67.9,
           "cgroup_cpu_seconds": null,
           "dir": "/workspace/eval_run/results/gemma4-26b-a4b-data-processing-cpu16/sample/base-1"
         },
         {
-          "input_rows_per_second": 2594.9087889560683,
-          "total_s": 38.537,
-          "cpu_seconds": 367.49,
-          "launch_seconds": 66.2,
+          "input_rows_per_second": 2615.6099602427284,
+          "total_s": 38.232,
+          "cpu_seconds": 363.13,
+          "launch_seconds": 69.6,
           "cgroup_cpu_seconds": null,
           "dir": "/workspace/eval_run/results/gemma4-26b-a4b-data-processing-cpu16/sample/base-2"
         },
         {
-          "input_rows_per_second": 2407.7819512664937,
-          "total_s": 41.532,
-          "cpu_seconds": 389.18,
+          "input_rows_per_second": 2589.197866500958,
+          "total_s": 38.622,
+          "cpu_seconds": 366.35,
           "launch_seconds": 68.6,
           "cgroup_cpu_seconds": null,
           "dir": "/workspace/eval_run/results/gemma4-26b-a4b-data-processing-cpu16/sample/base-3"
         }
       ],
-      "head_rate": 7528.986598403855,
+      "head_rate": 7523.322299127295,
       "head_repeats": [
-        7528.986598403855,
-        7609.770945894528,
-        6335.931065070013
+        7473.28301322771,
+        7698.229407236336,
+        7523.322299127295
       ],
-      "head_launch_seconds": 41.7,
-      "head_cpu_share": 0.7154454159538743,
+      "head_launch_seconds": 42.4,
+      "head_cpu_share": 0.7566231970704731,
       "head_cgroup_cpu_share": null,
       "head_launches": [
         {
-          "input_rows_per_second": 7528.986598403855,
-          "total_s": 13.282,
-          "cpu_seconds": 153.32,
-          "launch_seconds": 41.7,
+          "input_rows_per_second": 7473.28301322771,
+          "total_s": 13.381,
+          "cpu_seconds": 161.99,
+          "launch_seconds": 44.4,
           "cgroup_cpu_seconds": null,
           "dir": "/workspace/eval_run/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-1"
         },
         {
-          "input_rows_per_second": 7609.770945894528,
-          "total_s": 13.141,
-          "cpu_seconds": 149.9,
-          "launch_seconds": 40.5,
+          "input_rows_per_second": 7698.229407236336,
+          "total_s": 12.99,
+          "cpu_seconds": 159.0,
+          "launch_seconds": 41.8,
           "cgroup_cpu_seconds": null,
           "dir": "/workspace/eval_run/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-2"
         },
         {
-          "input_rows_per_second": 6335.931065070013,
-          "total_s": 15.783,
-          "cpu_seconds": 180.67,
-          "launch_seconds": 44.5,
+          "input_rows_per_second": 7523.322299127295,
+          "total_s": 13.292,
+          "cpu_seconds": 160.9,
+          "launch_seconds": 42.4,
           "cgroup_cpu_seconds": null,
           "dir": "/workspace/eval_run/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-3"
         }
       ],
-      "noise_margin": 0.20172747363793683,
+      "noise_margin": 0.03349818712225307,
       "within_noise": false,
-      "speedup": 2.9014455654268936,
+      "speedup": 2.8763165814023477,
       "checks": {
         "inputs": {
           "pass": true,
@@ -480,25 +480,25 @@
         "cold_launches": {
           "limit": 4.0,
           "base": {
-            "warm_up_s": 39.943,
-            "measured_median_s": 38.537,
-            "ratio": 1.036,
-            "warm_up_launch_s": 69.4
+            "warm_up_s": 39.021,
+            "measured_median_s": 38.232,
+            "ratio": 1.021,
+            "warm_up_launch_s": 71.0
           },
           "head": {
-            "warm_up_s": 13.823,
-            "measured_median_s": 13.282,
-            "ratio": 1.041,
-            "warm_up_launch_s": 42.0
+            "warm_up_s": 13.539,
+            "measured_median_s": 13.292,
+            "ratio": 1.019,
+            "warm_up_launch_s": 45.6
           },
           "problems": [],
           "pass": true
         },
         "whole_launch": {
-          "clock_saved_s": 25.25,
-          "launch_saved_s": 24.5,
-          "needed_s": 8.94,
-          "margin_s": 15.56,
+          "clock_saved_s": 24.94,
+          "launch_saved_s": 26.2,
+          "needed_s": 8.7,
+          "margin_s": 17.49,
           "problems": [],
           "pass": true
         }
@@ -506,14 +506,14 @@
     }
   ],
   "verdict": {
-    "gain": 2.9014455654268936,
+    "gain": 2.8763165814023477,
     "points_measured": 1,
     "points_outside_noise": 1,
     "points_fit_on_head_only": [],
     "failed": [],
     "pass": true
   },
-  "wall_seconds": 506.4,
-  "launch_seconds": 438.0,
+  "wall_seconds": 539.1,
+  "launch_seconds": 451.3,
   "launches": 8
 }
