@@ -119,13 +119,16 @@ def test_unsupported_wrapper_and_model_keep_their_encoder(tokenizer):
 
     converted = CustomConversion(tokenizer_object=tokenizer.backend_tokenizer)
     assert converted("hello")["input_ids"] == [13]
-    assert ByteBPE.from_tokenizer(converted) is None
+    assert ByteBPE.resolve(converted) == (None, byte_bpe.NativeRejection.WRAPPER)
     assert ByteBPE.from_tokenizer(CustomCalls(tokenizer_object=tokenizer.backend_tokenizer)) is None
     word_level = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel({"x": 0})))
-    assert ByteBPE.from_tokenizer(word_level) is None
+    assert ByteBPE.resolve(word_level) == (None, byte_bpe.NativeRejection.MODEL)
     altered = Tokenizer.from_str(tokenizer.backend_tokenizer.to_str())
     altered.normalizer = normalizers.NFKC()
-    assert ByteBPE.from_tokenizer(PreTrainedTokenizerFast(tokenizer_object=altered)) is None
+    assert ByteBPE.resolve(PreTrainedTokenizerFast(tokenizer_object=altered)) == (
+        None,
+        byte_bpe.NativeRejection.NORMALIZER,
+    )
 
 
 def test_fallback_ignores_backend_padding_and_truncation(tokenizer):
@@ -317,7 +320,7 @@ def test_unsupported_split_skips_vocabulary_serialization(monkeypatch):
         pytest.fail("An unsupported pre-tokenizer serialized its entire vocabulary")
 
     monkeypatch.setattr(Tokenizer, "__getstate__", unexpected)
-    assert ByteBPE.from_tokenizer(wrapper) is None
+    assert ByteBPE.resolve(wrapper) == (None, byte_bpe.NativeRejection.PATTERN)
 
 
 def test_tokenizer_load_can_finish_while_native_build_runs(tmp_path, monkeypatch):
@@ -354,8 +357,12 @@ def test_real_noexec_scratch_unlinks_mapped_library(tmp_path, monkeypatch):
         pytest.skip("needs an ST_NOEXEC mount at /run/lock")
     monkeypatch.setenv("TMPDIR", str(scratch))
     monkeypatch.setenv("HALO_DATA_ROOT", str(tmp_path))
-    monkeypatch.setattr(native_library.native_library_build, "_future", None)
+    monkeypatch.setattr(
+        native_library, "native_library_build", native_library.BackgroundBuild(native_library._compile)
+    )
+    assert native_library.native_library_status().state == "uninitialized"
     mapped = Path(native_library.load_native_library()._name)
+    assert native_library.native_library_status().state == "ready"
     assert mapped.parent.parent == tmp_path
     assert f"{mapped} (deleted)" in Path("/proc/self/maps").read_text()
     assert not list(tmp_path.iterdir())
@@ -395,8 +402,25 @@ def test_native_graph_raises_without_executable_scratch(tmp_path, monkeypatch):
     assert native_library.supports_native_library()
     with pytest.raises(PermissionError, match="TMPDIR"):
         ByteBPE.from_tokenizer(wrapper)
-    monkeypatch.setattr(native_library.shutil, "which", lambda command: None)
-    assert ByteBPE.from_tokenizer(wrapper) is None
+
+
+def test_missing_compiler_is_cached_and_explained(monkeypatch):
+    calls = []
+
+    def missing(name):
+        calls.append(name)
+
+    monkeypatch.setattr(native_library.native_library_build, "_future", None)
+    monkeypatch.setattr(native_library.shutil, "which", missing)
+    native_library._compiler.cache_clear()
+    try:
+        status = native_library.native_library_status()
+        assert status.state == "unavailable" and "gcc" in status.reason
+        wrapper = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.BPE()))
+        assert ByteBPE.resolve(wrapper) == (None, byte_bpe.NativeRejection.NATIVE)
+        assert calls == ["gcc"]
+    finally:
+        native_library._compiler.cache_clear()
 
 
 @pytest.mark.parametrize("stage", ["compile", "load"])
@@ -419,6 +443,8 @@ def test_native_loader_propagates_warmup_errors(tmp_path, monkeypatch, stage):
     with pytest.raises(type(error)) as raised:
         native_library.load_native_library()
     assert raised.value is error
+    assert native_library.native_library_status() == native_library.NativeAvailability("unavailable", str(error))
+    assert native_library.supports_native_library()
     assert not list(tmp_path.iterdir())
 
 

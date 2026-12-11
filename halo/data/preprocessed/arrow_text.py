@@ -3,6 +3,7 @@
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from functools import partial
 from itertools import chain
 
 import numpy as np
@@ -17,6 +18,7 @@ from halo.data.pipeline.coordinated_map import PACK_BATCH_ROWS, resolve_map_num_
 from halo.data.pipeline.hf_text import encode_hf_batches, resolve_hf_batch_backend
 from halo.data.pipeline.native_library import supports_native_library
 from halo.data.sources.parquet_split import ParquetSplit, supports_plain_text
+from halo.data.sources.parquet_virtual import DEFAULT_GROUP_BYTES
 from halo.hardware import available_cpu_count
 from halo.runtime.ranks import launcher_global_world_size
 
@@ -61,12 +63,12 @@ def _text_batches(column):
         yield pending[0] if len(pending) == 1 else pa.concat_arrays(pending)
 
 
-def _source_batches(dataset, field, *, native):
+def _source_batches(dataset, field, *, native, plans=None, readers=1, pool=None):
     if dataset._indices is not None:
         # The public iterator applies a selection or shuffle before handing us its Arrow buffers.
         tables = dataset.with_format("arrow", columns=[field]).iter(batch_size=1024)
     elif isinstance(dataset, ParquetSplit) and dataset.deferred:
-        tables = dataset.iter_tables()
+        tables = dataset.iter_tables(column=field, plans=plans, workers=readers, pool=pool)
     elif native:
         yield from _text_batches(dataset.data.column(field))
         return
@@ -81,8 +83,7 @@ def _source_batches(dataset, field, *, native):
 
 
 def _prefetch(batches):
-    # Parquet decodes sequentially within each column chunk. Read one batch ahead while the
-    # encoder uses the other CPUs; on error the executor joins before the reader is discarded.
+    # Hold one result ahead of the consumer. Join the producer before closing its generator.
     try:
         with ThreadPoolExecutor(max_workers=1) as reader:
             pending = reader.submit(next, batches, None)
@@ -115,7 +116,7 @@ def _encode_column(batches, encoder, config, workers, pack):
             yield tokens
 
 
-def encode_text_split(dataset, tokenizer, config, split_name, pack):
+def encode_text_split(dataset, tokenizer, config, split_name, pack, *, tokenizer_snapshot: bytes | None = None):
     """Yield accepted token rows in source order when the input and tokenizer support direct buffer access."""
     format_options = dataset.format
     if (
@@ -137,17 +138,30 @@ def encode_text_split(dataset, tokenizer, config, split_name, pack):
     streaming = isinstance(dataset, ParquetSplit) and dataset.deferred
     if pack and not supports_native_library():
         return None
-    encoder = ByteBPE.from_tokenizer(tokenizer)
-    batches = _source_batches(dataset, config.text_field, native=encoder is not None)
+    encoder, rejection = ByteBPE.resolve(tokenizer, snapshot=tokenizer_snapshot)
+    plans = None
+    readers = 0
+    if streaming and workers >= 4 and dataset._indices is None:
+        max_readers = min(8, max(1, workers // 8))
+        # Native workers encode entire groups. Larger groups amortize their per-batch setup.
+        target_bytes = 2 * DEFAULT_GROUP_BYTES if encoder is not None else DEFAULT_GROUP_BYTES
+        plans, readers = dataset.plan_column(config.text_field, max_readers, target_bytes=target_bytes)
+    source = partial(
+        _source_batches, dataset, config.text_field, native=encoder is not None, plans=plans, readers=readers
+    )
     if encoder is None:
         backend = resolve_hf_batch_backend(tokenizer)
         if backend is None:
             return None
-        logger.info("Encoding the %s split with %s in Arrow batches.", split_name, type(tokenizer).__name__)
-        return encode_hf_batches(
-            batches, backend, tokenizer.eos_token_id if config.append_eos else None, config, workers, pack
+        logger.info(
+            "Encoding the %s split with %s in Arrow batches (%s).", split_name, type(tokenizer).__name__, rejection
         )
-    if streaming and workers > 1:
+        return encode_hf_batches(
+            source, backend, tokenizer.eos_token_id if config.append_eos else None, config, workers, pack, readers
+        )
+    batches = source()
+    workers -= readers
+    if streaming and not readers and workers > 1:
         batches = _prefetch(batches)
         workers -= 1
     if streaming and pack and workers > 1:

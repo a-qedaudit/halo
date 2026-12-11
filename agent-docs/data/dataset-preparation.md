@@ -16,8 +16,15 @@ to S3, the Hub or a local path.
 
 In `--mode text`, a local Parquet file, a directory of Parquet shards or a quoted Parquet glob
 can feed the tokenizer in Arrow batches. Files matched by a glob are read in sorted order.
-Directories with named splits follow Hugging Face split discovery.
-For a standard Hugging Face fast tokenizer, Halo uses its Rust backend to encode the text.
+Directories with named splits follow Hugging Face split discovery. On a flat string column
+with independent plain-encoded pages, PyArrow can decode groups of pages concurrently.
+Decoding and tokenization share the split's CPU budget. Packing consumes accepted documents
+in file order across page and shard boundaries.
+
+For a local Qwen2 or Gemma BPE tokenizer with standard settings, Halo reads the vocabulary
+and merges once and passes them to the Transformers wrapper. Hub IDs and configurations
+that use remote code go through AutoTokenizer. For standard fast tokenizers, Halo uses
+the Hugging Face Rust backend to encode the text.
 On supported ByteLevel BPE graphs such as Qwen3's, Halo can encode directly from Arrow buffers.
 The native encoder and packer use `gcc` to build a process-local library. Halo unlinks the
 library after loading it. Set `TMPDIR` to a writable filesystem that permits executable mappings

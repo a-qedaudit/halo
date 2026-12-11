@@ -25,6 +25,7 @@ from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.byte_bpe import finish_byte_bpe_warmup, warm_byte_bpe
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.pipeline.fast_tokenizer import build_local_bpe_snapshot, load_local_bpe
 from halo.data.pipeline.native_library import supports_native_library
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
@@ -94,7 +95,7 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
         tokenizer.pad_token = tokenizer.eos_token
 
 
-def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
+def _load_tokenizer(config: PreprocessingConfig, *, capture_model: bool):
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
     # The final graph is available only after HF loads it. Overlap a possible native build with that load.
     if (
@@ -106,10 +107,14 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     ):
         warm_byte_bpe()
     try:
-        tokenizer = AutoTokenizer.from_pretrained(
-            config.model_name_or_path, trust_remote_code=config.trust_remote_code
-        )
+        tokenizer = None if config.trust_remote_code else load_local_bpe(config.model_name_or_path)
+        local = tokenizer is not None
+        if not local:
+            tokenizer = AutoTokenizer.from_pretrained(
+                config.model_name_or_path, trust_remote_code=config.trust_remote_code
+            )
         apply_tokenizer_overrides(tokenizer, config)
+        snapshot = build_local_bpe_snapshot(tokenizer) if local and capture_model else None
     except BaseException:
         finish_byte_bpe_warmup()
         raise
@@ -118,7 +123,11 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Pad token: {tokenizer.pad_token}")
     logger.info(f"EOS token: {tokenizer.eos_token}")
 
-    return tokenizer
+    return tokenizer, snapshot
+
+
+def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
+    return _load_tokenizer(config, capture_model=False)[0]
 
 
 def load_vlm_processor(config: PreprocessingConfig):
@@ -327,13 +336,23 @@ def bake_scratch_path(destination: str) -> str:
 
 
 def bake(
-    dataset: DatasetDict, tokenizer_or_processor, config: PreprocessingConfig, output_dir: str, scratch: str
+    dataset: DatasetDict,
+    tokenizer_or_processor,
+    config: PreprocessingConfig,
+    output_dir: str,
+    scratch: str,
+    *,
+    tokenizer_snapshot: bytes | None = None,
 ) -> None:
     """Every intermediate map writes ``scratch``, cleared of a killed bake's first and removed afterwards, since no
     later run re-reads them."""
     logger.info(f"Processing dataset into {output_dir}")
     shutil.rmtree(scratch, ignore_errors=True)
-    prepare = preprocess_dataset
+    prepare = (
+        partial(preprocess_dataset, tokenizer_snapshot=tokenizer_snapshot)
+        if tokenizer_snapshot
+        else preprocess_dataset
+    )
     if config.pack_sequences and config.num_shards == 1 and config.mode == "text":
         prepare = partial(prepare, staged_output=True)
     with scratch_dataset_maps(scratch):
@@ -419,18 +438,24 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
+        tokenizer_snapshot = None
         local_parquet = _local_parquet_source(args.input) is not None
         if local_parquet and not config.is_vlm and config.mode == "text":
             with ThreadPoolExecutor(max_workers=1) as loader:
                 pending = loader.submit(load_input_dataset, args, text_field=config.text_field)
-                tokenizer_or_processor = load_tokenizer(config)
+                tokenizer_or_processor, tokenizer_snapshot = _load_tokenizer(
+                    config,
+                    capture_model=config.tokenizer_backend == "hf"
+                    and not config.train_on_completions_only
+                    and supports_native_library(),
+                )
                 dataset = pending.result()
         else:
             tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
             dataset = load_input_dataset(args, stream_parquet=False) if local_parquet else load_input_dataset(args)
         require_declared_columns(dataset, config, args.input)
         try:
-            bake(dataset, tokenizer_or_processor, config, staged, scratch)
+            bake(dataset, tokenizer_or_processor, config, staged, scratch, tokenizer_snapshot=tokenizer_snapshot)
             if output_type == "local":
                 publish_local_output(staged, destination)
         except BaseException:

@@ -493,6 +493,61 @@ cache_result:
     return take;
 }
 
+// Until the first crossing, only the two inner edges can change the boundary pair.
+// The child trees have increasing ranks toward the root. Equal ranks merge leftmost.
+static int certifies_merge(const Model *m, const int *rules, const int *roots, int a, int b, int rank) {
+    int left[sizeof(m->spellings->bytes)], right[sizeof(m->spellings->bytes)];
+    int nl = 0, nr = 0;
+    while (roots[a] > 0) {
+        left[nl++] = a;
+        a = rules[3*(size_t)(roots[a]-1)+1];
+    }
+    while (roots[b] > 0) {
+        right[nr++] = b;
+        b = rules[3*(size_t)(roots[b]-1)];
+    }
+    for (;;) {
+        int crossing = lookup(m, a, b).rank;
+        if (!nl && !nr) return crossing == rank;
+        int lrank = nl ? roots[left[nl-1]] - 1 : INT32_MAX;
+        int rrank = nr ? roots[right[nr-1]] - 1 : INT32_MAX;
+        if (nl && lrank <= crossing && lrank <= rrank) a = left[--nl];
+        else if (crossing <= rrank) return 0;
+        else b = right[--nr];
+    }
+}
+
+static int index_spellings(Model *m, int max_id, const int *roots) {
+    size_t capacity = m->mask + 1;
+    int *known = calloc(capacity, sizeof(*known));
+    WordCache *cache = calloc(1, sizeof(*cache));
+    if (!known || !cache) { free(known); free(cache); return 0; }
+    Encoder e = {.model=m, .cache=cache->entries, .tails=cache->tails};
+    ShortToken *short_tokens = calloc(SHORT_TOKEN_SLOTS, sizeof(*short_tokens));
+    if (!short_tokens) { free(known); free(cache); return 0; }
+    int ids[32];
+    for (int id = 0; id <= max_id; ++id) {
+        const Spelling *item = &m->spellings[id];
+        int n = item->length;
+        if (n < 3 || (!roots[id] && (piece(&e, item->bytes, n, ids, n) != 1 || ids[0] != id))) continue;
+        if (n <= 8) {
+            uint64_t key = packed_key(item->bytes, n);
+            ShortToken *slot = &short_tokens[short_slot(key)];
+            if (!slot->length) *slot = (ShortToken){key, id, (Byte)n};
+        }
+        if (n == 3) continue;
+        size_t slot = piece_hash(item->bytes, n) & (capacity-1);
+        for (int probe = 0; probe < 8; ++probe, slot = (slot+1) & (capacity-1)) {
+            if (!known[slot]) { known[slot] = id+1; break; }
+        }
+    }
+    free(cache);
+    m->known_mask = capacity-1;
+    m->short_tokens = short_tokens;
+    m->known = known;
+    return 1;
+}
+
 // A vocabulary entry qualifies only if the rank-ordered encoder emits that exact ID.
 static int build_known_tokens(Model *m, const int *triples, int count) {
     if (count < 4096 || count > (INT32_MAX-256)/2) return 1;
@@ -510,7 +565,12 @@ static int build_known_tokens(Model *m, const int *triples, int count) {
     Spelling *spellings = calloc((size_t)max_id+1, sizeof(*spellings));
     if (!spellings) return 0;
     m->spellings = spellings;
+    // A byte has root -1. An internal root stores its merge rank plus one, and zero needs replay.
+    int *roots = calloc((size_t)max_id+1, sizeof(*roots));
+    if (!roots) return 0;
+    const int *rules = triples;
     for (int i = 0; i < 256; ++i) {
+        roots[m->alphabet[i]] = -1;
         spellings[m->alphabet[i]].bytes[0] = (Byte)i;
         spellings[m->alphabet[i]].length = 1;
     }
@@ -518,40 +578,19 @@ static int build_known_tokens(Model *m, const int *triples, int count) {
         Spelling *item = &spellings[triples[2]];
         const Spelling *left = &spellings[triples[0]], *right = &spellings[triples[1]];
         size_t n = left->length + right->length;
-        if (item->length || !left->length || !right->length || n > sizeof(item->bytes)) continue;
-        memcpy(item->bytes, left->bytes, left->length);
-        memcpy(item->bytes + left->length, right->bytes, right->length);
-        item->length = (Byte)n;
+        if (!left->length || !right->length || n > sizeof(item->bytes)) continue;
+        if (!item->length) {
+            memcpy(item->bytes, left->bytes, left->length);
+            memcpy(item->bytes + left->length, right->bytes, right->length);
+            item->length = (Byte)n;
+        } else if (roots[triples[2]] || item->length != n || memcmp(item->bytes, left->bytes, left->length)
+                   || memcmp(item->bytes + left->length, right->bytes, right->length)) continue;
+        if (roots[triples[0]] && roots[triples[1]] && certifies_merge(m, rules, roots, triples[0], triples[1], i))
+            roots[triples[2]] = i+1;
     }
-    size_t capacity = 1;
-    while (capacity <= (size_t)count * 2) capacity *= 2;
-    int *known = calloc(capacity, sizeof(*known));
-    WordCache *cache = calloc(1, sizeof(*cache));
-    if (!known || !cache) { free(known); free(cache); return 0; }
-    Encoder e = {.model=m, .cache=cache->entries, .tails=cache->tails};
-    ShortToken *short_tokens = calloc(SHORT_TOKEN_SLOTS, sizeof(*short_tokens));
-    if (!short_tokens) { free(known); free(cache); return 0; }
-    int ids[32];
-    for (int id = 0; id <= max_id; ++id) {
-        const Spelling *item = &spellings[id];
-        int n = item->length;
-        if (n < 3 || piece(&e, item->bytes, n, ids, n) != 1 || ids[0] != id) continue;
-        if (n <= 8) {
-            uint64_t key = packed_key(item->bytes, n);
-            ShortToken *slot = &short_tokens[short_slot(key)];
-            if (!slot->length) *slot = (ShortToken){key, id, (Byte)n};
-        }
-        if (n == 3) continue;
-        size_t slot = piece_hash(item->bytes, n) & (capacity-1);
-        for (int probe = 0; probe < 8; ++probe, slot = (slot+1) & (capacity-1)) {
-            if (!known[slot]) { known[slot] = id+1; break; }
-        }
-    }
-    free(cache);
-    m->known_mask = capacity-1;
-    m->short_tokens = short_tokens;
-    m->known = known;
-    return 1;
+    int ok = index_spellings(m, max_id, roots);
+    free(roots);
+    return ok;
 }
 
 static int encode_row(Encoder *e, const Byte *p, int bytes, int cap, int eos, int normalized, int *out) {

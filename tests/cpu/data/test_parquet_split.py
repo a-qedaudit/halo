@@ -104,5 +104,138 @@ def test_multifile_schema_cast_uses_hf_builder(tmp_path):
     assert train.features["x"] == Value("int64")
 
 
+@pytest.mark.parametrize("kind", [pa.string(), pa.large_string()])
+def test_virtual_and_unsplit_shards_keep_order_and_source_info(tmp_path, kind):
+    paths = []
+    for i in range(3):
+        values = [None if j % 19 == 3 else "" if j % 31 == 0 else f"{i} 文 {j}" * 10 for j in range(2300)]
+        schema = pa.schema(
+            [("extra", pa.int64()), pa.field("text", kind, metadata={b"comment": b"text"})],
+            metadata={b"owner": b"file"},
+        )
+        table = pa.Table.from_arrays([pa.array(range(len(values))), pa.array(values, type=kind)], schema=schema)
+        path = tmp_path / f"{i}.parquet"
+        pq.write_table(
+            table,
+            path,
+            use_dictionary=True,
+            data_page_size=500,
+            dictionary_pagesize_limit=200 if i != 1 else 1 << 20,
+            write_batch_size=32,
+        )
+        paths.append(str(path))
+    source = parquet_split.read_parquet_split(paths)
+    original = pa.concat_tables(source.iter_tables(batch_rows=127))
+    size = source.info.dataset_size
+    plans, workers = source.plan_column("text", 2, target_bytes=4096)
+    assert workers == 2
+    assert [p is not None for p in plans] == [True, False, True]
+    tables = source.iter_tables(batch_rows=127, column="text", plans=plans, workers=2)
+    assert pa.concat_tables(tables).equals(original.select(["text"]), check_metadata=True)
+    assert source.info.dataset_size == size
+    assert source.deferred
+
+
+@pytest.mark.parametrize("nullable", [False, True])
+@pytest.mark.parametrize("batch_rows", [39, 64, 16384])
+def test_virtual_string_sizes_use_original_validity_boundaries(tmp_path, monkeypatch, nullable, batch_rows):
+    path = tmp_path / "strings.parquet"
+    # The largest case has a 64 MiB Arrow row group with a single 8 KiB dictionary entry.
+    first_rows = 8192 if batch_rows == 16384 else 129
+    first = pa.array(["x" * 8192] * (first_rows - 1) + [None if nullable else "x" * 8192])
+    texts = [None if nullable and i % 43 == 5 else f"{i}/abcdefghijk" * 6 for i in range(2048)]
+    with pq.ParquetWriter(
+        path,
+        pa.schema([("text", pa.string())]),
+        dictionary_pagesize_limit=12288,
+        data_page_size=8192,
+        write_batch_size=32,
+    ) as writer:
+        writer.write_table(pa.table({"text": first}))
+        writer.write_table(pa.table({"text": texts}))
+
+    source = parquet_split.read_parquet_split([str(path)])
+    expected = sum(t.nbytes for t in source.iter_tables(batch_rows=batch_rows))
+    plans, readers = source.plan_column("text", 2)
+    assert plans is not None
+    monkeypatch.setattr(parquet_split, "_source_tables", lambda *_: pytest.fail("reread the selected string column"))
+    largest = max(t.nbytes for t in source.iter_tables(batch_rows, column="text", plans=plans, workers=readers))
+    assert largest <= 32 << 20
+    assert source.info.dataset_size == expected
+    assert source.info.splits["train"].num_bytes == expected
+
+
+@pytest.mark.parametrize("kind", [pa.string(), pa.large_string(), pa.binary(), pa.large_binary()])
+@pytest.mark.parametrize("dictionary", [False, True])
+def test_unselected_binary_column_sizes(tmp_path, monkeypatch, kind, dictionary):
+    path = tmp_path / "side-column.parquet"
+    encoded = [None if i % 47 == 3 else "s" * (i % 101) for i in range(3109)]
+    pq.write_table(
+        pa.table({"text": [str(i) * 7 for i in range(len(encoded))], "other": pa.array(encoded, type=kind)}),
+        path,
+        row_group_size=493,
+        write_batch_size=16,
+        data_page_size=128,
+        use_dictionary=["other"] if dictionary else False,
+    )
+    split = parquet_split.read_parquet_split([str(path)])
+    expected = sum(t.nbytes for t in split.iter_tables(125))
+    plans, workers = split.plan_column("text", 2, target_bytes=512)
+    assert plans is not None
+    monkeypatch.setattr(parquet_split, "_source_tables", lambda *_: pytest.fail("expanded the side column"))
+    assert sum(len(t) for t in split.iter_tables(125, column="text", plans=plans, workers=workers)) == len(encoded)
+    assert split.info.dataset_size == expected
+
+
+def test_large_residual_dictionary_counts_indices_without_expanding(tmp_path, monkeypatch):
+    path = tmp_path / "repeat.parquet"
+    count = 8193
+    texts = [str(i) for i in range(count)]
+    repeats = pa.DictionaryArray.from_arrays(
+        pa.array([0] * (count - 1) + [None], type=pa.int32()), pa.array(["y" * 8192])
+    )
+    pq.write_table(
+        pa.table({"text": texts, "id": repeats}),
+        path,
+        data_page_size=512,
+        write_batch_size=64,
+        store_schema=False,
+        use_dictionary=["id"],
+    )
+    source = parquet_split.read_parquet_split([str(path)])
+    plans, workers = source.plan_column("text", 2, target_bytes=4096)
+    assert plans is not None
+    checked = []
+    original = parquet_split._SourceStringBytes.add
+
+    def inspect(self, chunk, offset_width=0):
+        if offset_width:
+            assert pa.types.is_dictionary(chunk.type)
+            assert chunk.nbytes < 1 << 20
+            checked.append(len(chunk))
+        return original(self, chunk, offset_width)
+
+    monkeypatch.setattr(parquet_split._SourceStringBytes, "add", inspect)
+    assert sum(len(t) for t in source.iter_tables(column="text", plans=plans, workers=workers)) == count
+    assert sum(checked) == count
+    assert source.info.dataset_size == sum(map(len, texts)) + (count - 1) * 8192 + 8 * count + (count + 7) // 8
+
+
+def test_unselected_unsupported_encoding_uses_original_size_accounting(tmp_path):
+    path = tmp_path / "delta.parquet"
+    pq.write_table(
+        pa.table({"text": [str(i) * 5 for i in range(1500)], "other": ["a" * 64] * 1500}),
+        path,
+        write_batch_size=16,
+        data_page_size=128,
+        use_dictionary=False,
+        column_encoding={"other": "DELTA_BYTE_ARRAY"},
+    )
+    projected = parquet_split.read_parquet_split([str(path)], text_field="text")
+    assert projected.plan_column("text", 2, target_bytes=512)[0] is not None
+    split = parquet_split.read_parquet_split([str(path)])
+    assert split.plan_column("text", 2, target_bytes=512) == (None, 0)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

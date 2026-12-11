@@ -234,6 +234,7 @@ def tokenize_dataset(
     eos_token_ids: frozenset[int] | None = None,
     pack: bool = False,
     packed_writer=None,
+    tokenizer_snapshot: bytes | None = None,
 ) -> Dataset:
     """Tokenize a split, optionally applying the configured pack to its accepted rows.
     Refuses ``reasoning_effort_field`` under a template that renders no level, as run setup does, since a run training
@@ -250,7 +251,7 @@ def tokenize_dataset(
     )
     context = f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
     try:
-        ids = encode_text_split(dataset, tokenizer, config, split_name, pack)
+        ids = encode_text_split(dataset, tokenizer, config, split_name, pack, tokenizer_snapshot=tokenizer_snapshot)
     finally:
         finish_byte_bpe_warmup()
     if ids is not None:

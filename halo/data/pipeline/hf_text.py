@@ -53,7 +53,7 @@ def resolve_hf_batch_backend(tokenizer):
     return backend
 
 
-def encode_hf_batches(batches, backend, eos, config, workers, pack):
+def encode_hf_batches(batches, backend, eos, config, workers, pack, readers=0):
     """Tokenize with one read-only backend and at most the split's configured CPU workers."""
     cap = None
     if not config.pack_sequences:
@@ -70,19 +70,22 @@ def encode_hf_batches(batches, backend, eos, config, workers, pack):
         "0",
     )
     # Rayon parallelizes over documents. Its process-wide pool can already be larger than this split's budget.
-    encode = partial(_encode_batch, backend=backend, eos=eos, cap=cap, rayon_batch_size=workers if use_rayon else None)
-    with closing(batches):
-        if use_rayon or workers == 1:
-            yield from map(encode, batches)
-            return
-        # The caller decodes Parquet and packs results. Keep the other CPUs encoding despite uneven row sizes.
-        pool = ThreadPoolExecutor(max_workers=workers - 1)
-        try:
-            pending = deque(pool.submit(encode, piece) for piece in islice(batches, 2 * workers))
-            for piece in batches:
+    encode = partial(
+        _encode_batch, backend=backend, eos=eos, cap=cap, rayon_batch_size=workers - readers if use_rayon else None
+    )
+    if use_rayon or workers == 1:
+        with closing(batches(pool=None) if callable(batches) else batches) as stream:
+            yield from map(encode, stream)
+        return
+    # Encoding and Parquet decoding share the other CPUs while the caller collects and packs rows.
+    pool = ThreadPoolExecutor(max_workers=workers - 1)
+    try:
+        with closing(batches(pool=pool) if callable(batches) else batches) as stream:
+            pending = deque(pool.submit(encode, piece) for piece in islice(stream, 2 * workers))
+            for piece in stream:
                 yield pending.popleft().result()
                 pending.append(pool.submit(encode, piece))
             for result in pending:
                 yield result.result()
-        finally:
-            pool.shutdown(cancel_futures=True)
+    finally:
+        pool.shutdown(cancel_futures=True)

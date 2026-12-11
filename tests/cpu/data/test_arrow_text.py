@@ -18,6 +18,7 @@ from halo.data.preprocessed import arrow_text, prepare_dataset_tool
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.preprocessed.tokenization import tokenize_dataset
+from halo.data.sources import parquet_split
 from halo.data.sources.parquet_split import ParquetSplit
 
 
@@ -75,6 +76,43 @@ def test_streamed_rows_reopen_with_hf_pack_order_and_boundaries(tmp_path, tokeni
             assert result.format == reference.format
         assert len(packed.cache_files) > 1
         assert source.deferred
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_parallel_pages_pack_across_rejected_rows_and_files(tmp_path, tokenizer, monkeypatch, native):
+    if not native:
+        tokenizer.backend_tokenizer.normalizer = normalizers.Replace("!", "")
+    monkeypatch.setenv("TOKENIZERS_PARALLELISM", "false")
+    monkeypatch.setattr(arrow_text, "available_cpu_count", lambda: 8)
+    monkeypatch.setattr(arrow_text, "DEFAULT_GROUP_BYTES", 2048)
+    paths = []
+    values = []
+    for shard in range(2):
+        texts = [
+            None if i % 13 == 0 else "" if i % 7 == 0 else f"{shard} {i} 猫 é! <EOS>"
+            for i in range(PACK_BATCH_ROWS + 53)
+        ]
+        values.extend(texts)
+        path = tmp_path / f"{shard}.parquet"
+        pq.write_table(pa.table({"text": texts}), path, use_dictionary=False, write_batch_size=32, data_page_size=512)
+        paths.append(str(path))
+    source = parquet_split.read_parquet_split(paths)
+    plans, _ = source.plan_column("text", 2, target_bytes=2048)
+    assert all(plan.num_row_groups > 1 for plan in plans)
+    config = PreprocessingConfig(
+        mode="text", model_name_or_path="local", num_proc=8, max_length=64, pack_sequences=True
+    )
+    accepted = [
+        row + [tokenizer.eos_token_id]
+        for row in tokenizer([text for text in values if text], add_special_tokens=False).input_ids
+    ]
+    assert len(accepted) > PACK_BATCH_ROWS
+    with scratch_dataset_maps(str(tmp_path / "maps")):
+        expected = coordinated_pack(Dataset.from_dict({"input_ids": accepted}), config.max_length, "bfd", num_proc=1)
+        actual = tokenize_dataset(source, tokenizer, config, pack=True)
+    assert actual["input_ids"][:] == expected["input_ids"][:]
+    assert actual["seq_lengths"][:] == expected["seq_lengths"][:]
+    assert source.deferred
 
 
 def test_direct_reader_preserves_input_snapshot_and_dataset_access(tmp_path):

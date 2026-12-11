@@ -9,6 +9,7 @@ import re
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from enum import StrEnum
 from functools import cached_property, partial
 from operator import add, itemgetter
 
@@ -273,6 +274,15 @@ class TokenSpans:
         return len(self.lengths)
 
 
+class NativeRejection(StrEnum):
+    WRAPPER = "wrapper override"
+    NATIVE = "native unavailable"
+    MODEL = "model setting"
+    NORMALIZER = "normalization semantics"
+    PATTERN = "unsupported pre-tokenizer pattern"
+    PROCESSOR = "post-processor changes single-sequence IDs"
+
+
 class ByteBPE:
     """An immutable merge table for the native encoder, with an HF backend for exceptional rows."""
 
@@ -299,51 +309,61 @@ class ByteBPE:
     @classmethod
     def from_tokenizer(cls, tokenizer) -> ByteBPE | None:
         """Return None when the wrapper or serialized tokenizer needs its own encoding semantics."""
-        if not supports_standard_hf_encoding(tokenizer) or not supports_native_library():
-            return None
+        return cls.resolve(tokenizer)[0]
+
+    @classmethod
+    def resolve(cls, tokenizer, *, snapshot: bytes | None = None) -> tuple[ByteBPE | None, NativeRejection | None]:
+        """Build an encoder or identify the graph component requiring HF semantics."""
+        if not supports_standard_hf_encoding(tokenizer):
+            return None, NativeRejection.WRAPPER
+        if not supports_native_library():
+            return None, NativeRejection.NATIVE
         backend = tokenizer.backend_tokenizer
         normalizer = backend.normalizer
         pre = backend.pre_tokenizer
-        if (
-            not isinstance(backend.model, models.BPE)
-            or (normalizer is not None and not isinstance(normalizer, normalizers.NFC))
-            or pre is None
-        ):
-            return None
+        if not isinstance(backend.model, models.BPE):
+            return None, NativeRejection.MODEL
+        if normalizer is not None and not isinstance(normalizer, normalizers.NFC):
+            return None, NativeRejection.NORMALIZER
+        if pre is None:
+            return None, NativeRejection.PATTERN
         try:
             # Inspect the small pre-tokenizer graph before serializing the vocabulary and merge table.
             pattern = _split_pattern(_load_json(pre.__getstate__()))
             if pattern is None:
-                return None
-            serialized = backend.__getstate__()
+                return None, NativeRejection.PATTERN
+            serialized = backend.__getstate__() if snapshot is None else snapshot
         except Exception as exc:
             # The tokenizers binding uses a plain Exception for a custom Python preprocessing step.
             if "cannot be serialized" in str(exc):
-                return None
+                return None, NativeRejection.PATTERN
             raise
         state, spans = _model_metadata(serialized)
         normalizer = state["normalizer"]
         pattern = _split_pattern(state["pre_tokenizer"])
         bpe = state["model"]
+        if pattern is None:
+            return None, NativeRejection.PATTERN
+        if normalizer not in (None, {"type": "NFC"}):
+            return None, NativeRejection.NORMALIZER
+        if not _single_sequence_ids(state["post_processor"]):
+            return None, NativeRejection.PROCESSOR
         if (
-            pattern is None
-            or normalizer not in (None, {"type": "NFC"})
-            or not _single_sequence_ids(state["post_processor"])
-            or bpe["type"] != "BPE"
+            bpe["type"] != "BPE"
             or bpe.get("dropout") is not None
             or bpe.get("ignore_merges")
             or bpe.get("end_of_word_suffix")
             or bpe.get("continuing_subword_prefix")
         ):
-            return None
+            return None, NativeRejection.MODEL
         # A normalized added token can match a spelling different from its literal entry.
         if normalizer and any(
             t["normalized"] and backend.normalizer.normalize_str(t["content"]) != t["content"]
             for t in state["added_tokens"]
         ):
-            return None
+            return None, NativeRejection.NORMALIZER
         if any(not t["content"] or t["id"] > _INT32_MAX for t in state["added_tokens"]):
-            return None
+            return None, NativeRejection.MODEL
         library = _library()
         tables = _serialized_tables(backend, serialized, spans, library) if spans is not None else None
         if tables is None:
@@ -355,15 +375,15 @@ class ByteBPE:
                 full_state["model"] = {key: value for key, value in bpe.items() if key not in ("vocab", "merges")}
                 full_state["model"]["vocab"] = None
                 if full_state != state:
-                    return None
+                    return None, NativeRejection.MODEL
             if len(bpe["merges"]) > _INT32_MAX or (tables := _bpe_tables(bpe)) is None:
-                return None
+                return None, NativeRejection.MODEL
         classes = _class_build.result()
         byte_ids, merges = tables
         kind, prefix_space = pattern
         names = [t["content"].encode("utf-8") for t in state["added_tokens"]]
         if sum(map(len, names)) > _INT32_MAX:
-            return None
+            return None, NativeRejection.MODEL
         offsets = np.empty(len(names) + 1, dtype=np.int32)
         offsets[0] = 0
         np.cumsum(list(map(len, names)), dtype=np.int32, out=offsets[1:])
@@ -388,7 +408,7 @@ class ByteBPE:
             tokenizer.eos_token_id,
             normalizer is not None,
             state["added_tokens"],
-        )
+        ), None
 
     @cached_property
     def added_pattern(self):

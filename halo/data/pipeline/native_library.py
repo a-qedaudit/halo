@@ -8,9 +8,18 @@ import tempfile
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import suppress
+from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
+from typing import Literal
 
 from halo.env import env_str
+
+
+@dataclass(frozen=True)
+class NativeAvailability:
+    state: Literal["uninitialized", "ready", "unavailable"]
+    reason: str | None = None
 
 
 class BackgroundBuild:
@@ -20,10 +29,12 @@ class BackgroundBuild:
         self._build = build
         self._lock = threading.Lock()
         self._future = None
+        self._last_error = None
 
     def start(self, executor: ThreadPoolExecutor | None = None) -> Future:
         with self._lock:
             if self._future is None:
+                self._last_error = None
                 if executor is not None:
                     self._future = executor.submit(self._build)
                 else:
@@ -33,6 +44,17 @@ class BackgroundBuild:
                     finally:
                         pool.shutdown(wait=False)
             return self._future
+
+    def status(self):
+        with self._lock:
+            future = self._future
+            if future is None or not future.done():
+                return self._last_error or NativeAvailability("uninitialized")
+            if future.cancelled():
+                return NativeAvailability("uninitialized")
+            if error := future.exception():
+                return NativeAvailability("unavailable", str(error))
+            return NativeAvailability("ready")
 
     def join(self) -> None:
         with self._lock:
@@ -45,16 +67,30 @@ class BackgroundBuild:
         future = self.start()
         try:
             return future.result()
-        except BaseException:
+        except BaseException as error:
             with self._lock:
                 if self._future is future:
                     self._future = None
+                    self._last_error = NativeAvailability("unavailable", str(error))
             raise
+
+
+@cache
+def _compiler():
+    return shutil.which("gcc")
+
+
+def native_library_status() -> NativeAvailability:
+    """Report process-local availability without starting or waiting for compilation."""
+    if _compiler() is None:
+        return NativeAvailability("unavailable", "gcc was not found on PATH")
+    return native_library_build.status()
 
 
 def supports_native_library() -> bool:
     """Whether a C compiler is available for native preprocessing."""
-    return shutil.which("gcc") is not None
+    # A failed eligible build must reach result() so its error is raised or a retry succeeds.
+    return _compiler() is not None
 
 
 def _scratch_candidates():
@@ -87,11 +123,14 @@ def _build_directory():
 
 
 def _compile() -> ctypes.CDLL:
+    compiler = _compiler()
+    if compiler is None:
+        raise FileNotFoundError("Native preprocessing requires gcc on PATH.")
     source = Path(__file__).with_name("fast_text_ops.c").resolve()
     with _build_directory() as directory:
         library = Path(directory) / "kernel.so"
         subprocess.run(
-            ["gcc", "-std=c11", "-O1", "-march=native", "-pthread", "-shared", "-fPIC", source, "-o", library],
+            [compiler, "-std=c11", "-O1", "-march=native", "-pthread", "-shared", "-fPIC", source, "-o", library],
             check=True,
             cwd=directory,
             env={**os.environ, "TMPDIR": directory},

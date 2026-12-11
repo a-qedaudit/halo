@@ -124,6 +124,7 @@ def _tokenize_splits(
     config: PreprocessingConfig,
     eos_token_ids: frozenset[int] | None,
     packed_writer: PackedSplitWriter | None,
+    tokenizer_snapshot: bytes | None,
 ) -> dict[str, Dataset]:
     tokenized = {}
     for split, split_data in splits.items():
@@ -140,6 +141,7 @@ def _tokenize_splits(
                 eos_token_ids=eos_token_ids,
                 pack=config.pack_sequences,
                 packed_writer=packed_writer,
+                tokenizer_snapshot=tokenizer_snapshot,
             )
         tokenized[split] = rows
     return tokenized
@@ -199,6 +201,7 @@ def preprocess_dataset(
     output_dir: str | None = None,
     *,
     staged_output: bool = False,
+    tokenizer_snapshot: bytes | None = None,
 ) -> dict[str, Any]:
     """Returns the baked ``train``/``test`` splits, ``metadata`` and, when sharded, ``shard_indices``."""
     _reject_unconsumed_image_columns(dataset, config)
@@ -224,7 +227,9 @@ def preprocess_dataset(
         if output_dir and staged_output and config.num_shards == 1 and config.pack_sequences
         else None
     )
-    tokenized = _tokenize_splits(splits, tokenizer_or_processor, config, eos_token_ids, packed_writer)
+    tokenized = _tokenize_splits(
+        splits, tokenizer_or_processor, config, eos_token_ids, packed_writer, tokenizer_snapshot
+    )
     metadata = PreprocessedDatasetMetadata(
         model_name=config.model_name_or_path,
         tokenizer_vocab_size=len(tokenizer),
